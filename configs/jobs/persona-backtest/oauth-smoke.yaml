@@ -1,0 +1,22 @@
+job_name: codex-oauth-persona-smoke
+jobs_dir: persona-backtest-runs/oauth-smoke/jobs
+n_attempts: 1
+timeout_multiplier: 1.0
+agent_setup_timeout_multiplier: 3.0
+n_concurrent_trials: 1
+quiet: false
+
+environment:
+  type: docker
+  delete: false
+
+agents:
+  - name: persona-codex
+    model_name: openai/gpt-5.6-sol
+    kwargs:
+      persona_path: persona/datasets/matraix-persona-dev-sample/persona_0042.yaml
+      version: "0.145.0"
+      reasoning_effort: ultra
+
+tasks:
+  - path: application/tasks/survey_price-sensitivity-hasbro-gaming-candy-land
