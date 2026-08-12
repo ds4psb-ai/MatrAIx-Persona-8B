@@ -120,6 +120,13 @@ def test_direct_specs_copy_mutable_collections_into_immutable_values() -> None:
             "same cohort size",
         ),
         (
+            lambda payload: payload["cases"][0]["matched_personas"].__setitem__(
+                1,
+                "./" + payload["cases"][0]["matched_personas"][0],
+            ),
+            "duplicate persona path",
+        ),
+        (
             lambda payload: payload["cases"][0].update(
                 {"matched_personas": ["/tmp/outside.yaml"] * 4}
             ),
@@ -147,6 +154,40 @@ def test_cases_reject_invalid_contracts(tmp_path: Path, mutation, match: str) ->
 
     with pytest.raises(ValueError, match=match):
         load_cases(path, repo_root=ROOT)
+
+
+def test_cases_reject_normalized_duplicate_decision_content(tmp_path: Path) -> None:
+    """Catch cloned historical cases whose IDs and cohorts were merely changed."""
+    payload = yaml.safe_load((FIXTURES / "cases.yaml").read_text())
+    first, clone = payload["cases"]
+    clone["context"] = f"  {first['context'].replace('concise ', 'concise   ')}  "
+    clone["question"] = f"\n{first['question']}\n"
+    clone["options"] = [
+        {"id": option["id"], "label": option["label"].replace(" ", "   ")}
+        for option in first["options"]
+    ]
+    path = tmp_path / "cases.yaml"
+    path.write_text(yaml.safe_dump(payload, sort_keys=False))
+
+    with pytest.raises(
+        ValueError,
+        match="duplicate historical case content.*case-a.*case-b",
+    ):
+        load_cases(path, repo_root=ROOT)
+
+
+def test_cases_allow_persona_reuse_across_different_decisions(tmp_path: Path) -> None:
+    """Catch a global persona-uniqueness rule that would reject valid reuse."""
+    payload = yaml.safe_load((FIXTURES / "cases.yaml").read_text())
+    payload["cases"][1]["matched_personas"] = list(
+        payload["cases"][0]["matched_personas"]
+    )
+    path = tmp_path / "cases.yaml"
+    path.write_text(yaml.safe_dump(payload, sort_keys=False))
+
+    cases = load_cases(path, repo_root=ROOT)
+
+    assert cases.cases[0].matched_personas == cases.cases[1].matched_personas
 
 
 @pytest.mark.parametrize(

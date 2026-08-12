@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
+from unicodedata import normalize
 
 import yaml
 
@@ -84,6 +85,7 @@ def load_cases(path: Path, *, repo_root: Path | None = None) -> CasesSpec:
     cases = tuple(_parse_case(raw, root, index) for index, raw in enumerate(raw_cases))
     case_ids = [case.case_id for case in cases]
     _reject_duplicates(case_ids, "case_id")
+    _reject_duplicate_case_content(cases)
     cohort_sizes = {len(case.matched_personas) for case in cases}
     if len(cohort_sizes) != 1:
         raise ValueError("every case must have the same cohort size")
@@ -193,6 +195,7 @@ def _parse_case(raw: Any, repo_root: Path, index: int) -> CaseSpec:
     personas = tuple(
         _resolve_persona(value, repo_root, case_id) for value in raw_personas
     )
+    _reject_duplicates([str(path) for path in personas], f"persona path in {case_id!r}")
     return CaseSpec(case_id, context, question, options, personas)
 
 
@@ -293,3 +296,30 @@ def _reject_duplicates(values: list[str], name: str) -> None:
         if value in seen:
             raise ValueError(f"duplicate {name}: {value!r}")
         seen.add(value)
+
+
+def _reject_duplicate_case_content(cases: tuple[CaseSpec, ...]) -> None:
+    seen: dict[tuple[str, str, tuple[tuple[str, str], ...]], str] = {}
+    for case in cases:
+        content = (
+            _normalize_identity_text(case.context),
+            _normalize_identity_text(case.question),
+            tuple(
+                (
+                    _normalize_identity_text(option.option_id),
+                    _normalize_identity_text(option.label),
+                )
+                for option in case.options
+            ),
+        )
+        first_case_id = seen.get(content)
+        if first_case_id is not None:
+            raise ValueError(
+                "duplicate historical case content: "
+                f"{first_case_id!r} and {case.case_id!r}"
+            )
+        seen[content] = case.case_id
+
+
+def _normalize_identity_text(value: str) -> str:
+    return " ".join(normalize("NFKC", value).split())

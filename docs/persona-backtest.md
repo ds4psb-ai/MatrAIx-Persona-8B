@@ -103,8 +103,12 @@ upstream의 로그인 전달 방식은 로컬 [agent guide](environment/agents.m
 
 사례는 최소 2개, 선택지는 사례마다 최소 2개여야 한다. 각 사례의 persona
 cohort 크기는 같아야 하고, 모든 persona 경로는 이 체크아웃 안의 유효한
-MatrAIx YAML이어야 한다. `label`, `outcome`, `actual`, `ground_truth` 같은
-정답 필드는 거부된다.
+MatrAIx YAML이어야 한다. 한 사례 안에서 같은 실제 persona 파일을 경로
+표현만 바꿔 중복 지정할 수 없다. 서로 다른 의사결정 사례라면 persona 재사용은
+허용한다. `context`, `question`, 그리고 순서가 보존된 option ID/label을
+Unicode와 공백 기준으로 정규화했을 때 이미 존재하는 사례와 같으면, `case_id`나
+cohort만 바꾼 복제 사례로 보고 거부한다. `label`, `outcome`, `actual`,
+`ground_truth` 같은 정답 필드도 거부된다.
 
 ```yaml
 schema_version: "1.0"
