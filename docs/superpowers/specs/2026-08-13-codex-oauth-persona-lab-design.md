@@ -258,8 +258,9 @@ It then creates three Harbor job configurations per case:
 
 The shuffled mapping is reproducible. The seed shuffles case order once, and
 each case receives the next case's entire cohort in a cyclic derangement. The
-manifest records only case identifiers, donor case identifiers, persona paths,
-configuration hashes, a `task_sha256` over the generated task tree, pins,
+manifest records only case identifiers, donor case identifiers, persona paths
+and their ordered `persona_sha256` values, configuration hashes, a `task_sha256`
+over the generated task tree, the fixed predictive-v1 `gates_sha256`, pins,
 expected trial counts, and the label commitment.
 
 No parser or verifier substitutes the first option, a neutral option, or any
@@ -276,22 +277,26 @@ uv run --no-sync python -m tools.persona_backtest run \
 
 The runner:
 
-1. Validates the manifest, exact pins, configuration hashes, and each generated
-   task tree against its prepared `task_sha256` before launching anything.
+1. Validates the manifest, exact pins, fixed predictive-v1 gate digest,
+   configuration hashes, generated task trees, and persona file digests before
+   launching anything.
 2. Starts each case/arm job with `uv run --no-sync harbor run -c <config> --yes`.
 3. Exports both Codex auth-selection variables and removes `OPENAI_API_KEY` from
    the child environment.
 4. Runs one Harbor job at a time; each job applies its configured trial
    concurrency. This avoids multiplying concurrency at both job and trial
    layers.
-5. Verifies the completed trial agent/model/version/reasoning/persona mapping,
-   task checksum, exact verifier reward, structured verifier output, and nonempty
-   survey trajectory.
-6. Writes a path-bound SHA-256 `prediction-commitment.json` over the manifest,
-   task trees, job metadata, and trial artifacts, then binds the terminal
-   `run-state.json` to its root digest.
-7. Stops on the first failed job. `--resume` skips only jobs whose saved Harbor
-   result and expected trial count are complete.
+5. Verifies each completed trial's agent/model/version/reasoning/persona mapping,
+   task checksum, exact verifier reward, and semantic agreement between the
+   survey decision, trajectory decision, and structured verifier response.
+6. Immediately creates a path-bound, create-once `receipts/<job>.json` after each
+   job. Existing receipts are validated rather than replaced, including on
+   resume.
+7. Requires every receipt to still match current artifacts before writing the
+   terminal SHA-256 `prediction-commitment.json`, then binds each run-state job
+   row to its receipt and the terminal state to the commitment root.
+8. Stops on the first failed job. `--resume` skips only jobs whose saved Harbor
+   result, expected trial count, and receipt all agree.
 
 The labels file path and label contents are never arguments, environment
 variables, task inputs, Harbor configurations, or child-process inputs during

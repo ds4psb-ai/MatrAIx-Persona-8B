@@ -64,6 +64,12 @@ def test_prepare_builds_equal_pinned_arms_without_labels(
     assert manifest.pins["model"] == "openai/gpt-5.6-sol"
     assert manifest.pins["codex_cli"] == "0.145.0"
     assert manifest.pins["reasoning_effort"] == "ultra"
+    assert (
+        manifest.gates_sha256
+        == hashlib.sha256(
+            (REPO_ROOT / "configs/persona-backtest/gates.yaml").read_bytes()
+        ).hexdigest()
+    )
 
     persisted = json.loads((local_run_dir / "manifest.json").read_text())
     assert set(persisted) == {
@@ -72,6 +78,7 @@ def test_prepare_builds_equal_pinned_arms_without_labels(
         "pins",
         "seed",
         "concurrency",
+        "gates_sha256",
         "label_sha256",
         "jobs",
     }
@@ -93,6 +100,7 @@ def test_prepare_builds_equal_pinned_arms_without_labels(
             "config_sha256",
             "expected_trials",
             "persona_paths",
+            "persona_sha256",
         }
         for job in persisted["jobs"]
     )
@@ -102,6 +110,11 @@ def test_prepare_builds_equal_pinned_arms_without_labels(
         assert not job.task_path.is_absolute()
         assert not job.jobs_dir.is_absolute()
         assert all(not path.is_absolute() for path in job.persona_paths)
+        assert len(job.persona_sha256) == len(job.persona_paths)
+        assert job.persona_sha256 == tuple(
+            hashlib.sha256((REPO_ROOT / path).read_bytes()).hexdigest()
+            for path in job.persona_paths
+        )
         config_bytes = (REPO_ROOT / job.config_path).read_bytes()
         assert hashlib.sha256(config_bytes).hexdigest() == job.config_sha256
         task_files = sorted(

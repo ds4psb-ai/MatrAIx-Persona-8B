@@ -162,8 +162,11 @@ cases:
 ```
 
 `prepare`는 이 파일을 검증하고 원본 bytes의 SHA-256만 manifest에 기록한다.
-또한 생성한 각 task tree의 파일 경로·크기·bytes를 묶은 `task_sha256`을 job별로
-고정한다. count 값은 생성 task/config/manifest에 기록하지 않는다. `run` 명령에는
+또한 생성한 각 task tree의 `task_sha256`, arm에 배정된 persona 파일별
+`persona_sha256`, 고정 `predictive-v1` gate 파일의 `gates_sha256`을 같이
+기록한다. 따라서 실행 또는 score 전에 task, persona 내용, 판정 기준 중
+하나라도 바뀌면 중단한다. count 값은 생성 task/config/manifest에 기록하지
+않는다. `run` 명령에는
 `--labels` 인자가 아예 없고, `score`가 마지막에 같은 파일의 digest를 다시
 확인한다.
 
@@ -202,15 +205,18 @@ uv run --no-sync python -m tools.persona_backtest run \
   --run-dir persona-backtest-runs/historical-launches-v1
 ```
 
-runner는 manifest의 pin·config hash·`task_sha256`을 검사한 다음 job을 순서대로
+runner는 manifest의 pin·config/task/persona/gate hash를 검사한 다음 job을 순서대로
 실행한다. 따라서 prepare 이후 task가 바뀌면 모델 호출 전에 거부한다. 각 job
-내부 trial 동시성만 `--concurrency` 값을 사용한다. 첫 실패에서 멈추고 진행
-상태를 `run-state.json`에 원자적으로 기록한다. 모든 job이 끝나면 trial별
+내부 trial 동시성만 `--concurrency` 값을 사용한다. job 하나가 끝날 때마다
 agent/model/version/reasoning/persona, task checksum, verifier reward·structured
-output, survey trajectory를 검증하고 관련 파일을 경로까지 포함해
-`prediction-commitment.json`의 SHA-256 root로 묶는다. `run-state.json`의 완료
-상태도 그 root digest를 참조한다. 이 단계의 argv와 child environment에는 labels
-경로나 값이 들어가지 않는다.
+output, survey decision·trajectory decision의 일치를 검증한 뒤 create-once
+`receipts/<job>.json`으로 해당 job의 결과를 즉시 묶는다. 첫 실패에서 멈추고
+진행 상태를 `run-state.json`에 원자적으로 기록한다. 모든 job이 끝나면
+모든 receipt와 현재 artifact가 일치하는지 다시 확인하고, 관련 파일을
+경로까지 포함해 `prediction-commitment.json`의 SHA-256 root로 묶는다.
+`run-state.json`의 각 job은 receipt digest를, 완료 상태는 commitment root를
+참조한다. 이 단계의 argv와 child environment에는 labels 경로나 값이 들어가지
+않는다.
 
 중단 후에는 다음처럼 이어간다. `--resume`은 저장된 Harbor 결과와 예상 trial
 수를 모두 만족하는 job만 건너뛴다.
@@ -270,9 +276,10 @@ bash scripts/run_persona_backtest.sh \
 
 ```text
 persona-backtest-runs/historical-launches-v1/
-├── manifest.json             # pins, config/task hashes, donor map, label digest
+├── manifest.json             # pins, config/task/persona/gate hashes, donor map, label digest
+├── receipts/<job>.json       # job 종료 즉시 고정한 경로 기반 receipt
 ├── prediction-commitment.json # 경로 결합 실행 증거의 SHA-256 commitment
-├── run-state.json            # job별 상태와 commitment root digest
+├── run-state.json            # job별 receipt와 commitment root digest
 ├── tasks/<case-id>/          # 정답 없는 shared-survey task
 ├── configs/<case>.<arm>.yaml # Harbor job 설정
 ├── jobs/<job-name>/          # 실제 trial 결과와 artifact

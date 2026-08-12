@@ -19,9 +19,11 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from tools.persona_backtest.policy import validate_gate_digest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMMITMENT_NAME = "prediction-commitment.json"
+RECEIPTS_DIR_NAME = "receipts"
 _COMMITMENT_FIELDS = {
     "schema_version",
     "algorithm",
@@ -44,8 +46,23 @@ _JOB_FIELDS = {
     "config_sha256",
     "expected_trials",
     "persona_paths",
+    "persona_sha256",
+}
+_JOB_RECEIPT_FIELDS = {
+    "schema_version",
+    "algorithm",
+    "experiment_id",
+    "case_id",
+    "arm",
+    "job_name",
+    "manifest_sha256",
+    "task_sha256",
+    "trial_names",
+    "files",
+    "root_sha256",
 }
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +92,9 @@ class _JobEvidence:
     case_id: str
     arm: str
     job_name: str
+    job_dir: Path
     task_path: Path
+    persona_paths: tuple[Path, ...]
     trial_names: tuple[str, ...]
     files: tuple[Path, ...]
     required_trials: int
@@ -114,13 +133,15 @@ def validate_job_provenance(
     job_name: str,
     *,
     repo_root: Path | None = None,
+    require_receipt: bool = False,
 ) -> ProvenanceReport:
-    """Validate one completed Harbor job without consulting labels or run state."""
+    """Read-only validation of one job and any existing sealed receipt."""
     root, run = _resolve_roots(run_dir, repo_root)
     errors: list[str] = []
     manifest = _read_json_object(run / "manifest.json", "manifest", errors)
     if manifest is None:
         return _report(errors, 0, 0, 0, 0, None)
+    _validate_manifest_gate_policy(manifest, root, errors)
     pins = manifest.get("pins")
     if not isinstance(pins, dict):
         errors.append("manifest pins must be an object")
@@ -133,6 +154,18 @@ def validate_job_provenance(
 
     before = len(errors)
     evidence = _validate_job(matches[0], pins, root, errors)
+    receipt_digest: str | None = None
+    if evidence is not None:
+        receipt = _validate_job_receipt(
+            root,
+            run,
+            manifest,
+            evidence,
+            errors,
+            required=require_receipt,
+        )
+        if receipt is not None:
+            receipt_digest = _text(receipt.get("root_sha256"))
     verified_jobs = int(evidence is not None and len(errors) == before)
     required_trials = _positive_int(matches[0].get("expected_trials")) or 0
     verified_trials = evidence.verified_trials if evidence is not None else 0
@@ -142,8 +175,57 @@ def validate_job_provenance(
         verified_jobs,
         required_trials,
         verified_trials,
-        None,
+        receipt_digest,
     )
+
+
+def seal_job_provenance(
+    run_dir: Path,
+    job_name: str,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Create-once a path-bound receipt immediately after one job completes.
+
+    If a receipt already exists it is only validated.  It is never silently
+    replaced, so resume cannot redefine an earlier evidence boundary.
+    """
+    root, run = _resolve_roots(run_dir, repo_root)
+    errors: list[str] = []
+    manifest = _read_json_object(run / "manifest.json", "manifest", errors)
+    if manifest is None:
+        raise ValueError("cannot seal job receipt: " + "; ".join(errors))
+    _validate_manifest_gate_policy(manifest, root, errors)
+    pins = manifest.get("pins")
+    if not isinstance(pins, dict):
+        errors.append("manifest pins must be an object")
+        raise ValueError("cannot seal job receipt: " + "; ".join(errors))
+    records = _manifest_jobs(manifest, errors)
+    matches = [record for record in records if record.get("job_name") == job_name]
+    if len(matches) != 1:
+        errors.append(f"manifest must contain exactly one job named {job_name!r}")
+        raise ValueError("cannot seal job receipt: " + "; ".join(errors))
+    evidence = _validate_job(matches[0], pins, root, errors)
+    if errors or evidence is None:
+        detail = "; ".join(errors) or "job evidence is incomplete"
+        raise ValueError(f"cannot seal job receipt: {detail}")
+
+    expected = _build_job_receipt(root, run, manifest, evidence)
+    path = _job_receipt_path(run, evidence.job_name)
+    if path.exists() or path.is_symlink():
+        existing_errors: list[str] = []
+        existing = _read_json_object(path, "job receipt", existing_errors)
+        if existing is not None:
+            _validate_job_receipt_shape(existing, existing_errors)
+        if existing_errors or existing != expected:
+            detail = "; ".join(existing_errors) or (
+                "job receipt does not match current artifacts"
+            )
+            raise ValueError(f"cannot seal job receipt: {detail}")
+        return expected
+
+    _exclusive_write_json(path, expected)
+    return expected
 
 
 def write_prediction_commitment(
@@ -162,21 +244,37 @@ def write_prediction_commitment(
     manifest = _read_json_object(run / "manifest.json", "manifest", errors)
     if manifest is None:
         raise ValueError("cannot create prediction commitment: " + "; ".join(errors))
+    _validate_manifest_gate_policy(manifest, root, errors)
     pins = manifest.get("pins")
     if not isinstance(pins, dict):
         errors.append("manifest pins must be an object")
         raise ValueError("cannot create prediction commitment: " + "; ".join(errors))
     records = _manifest_jobs(manifest, errors)
     evidence: list[_JobEvidence] = []
+    receipts: dict[str, dict[str, Any]] = {}
     for record in records:
         item = _validate_job(record, pins, root, errors)
         if item is not None:
             evidence.append(item)
+            receipt = _validate_job_receipt(
+                root,
+                run,
+                manifest,
+                item,
+                errors,
+                required=True,
+            )
+            if receipt is not None:
+                receipts[item.job_name] = receipt
     if errors or len(evidence) != len(records):
         detail = "; ".join(errors) or "not every manifest job was verified"
         raise ValueError(f"cannot create prediction commitment: {detail}")
 
-    commitment = _build_commitment(root, run, manifest, evidence)
+    if len(receipts) != len(records):
+        raise ValueError(
+            "cannot create prediction commitment: not every job has a valid receipt"
+        )
+    commitment = _build_commitment(root, run, manifest, evidence, receipts)
     _atomic_write_json(run / COMMITMENT_NAME, commitment)
     return commitment
 
@@ -192,6 +290,7 @@ def validate_run_provenance(
     manifest = _read_json_object(run / "manifest.json", "manifest", errors)
     if manifest is None:
         return _report(errors, 0, 0, 0, 0, None)
+    _validate_manifest_gate_policy(manifest, root, errors)
     pins = manifest.get("pins")
     if not isinstance(pins, dict):
         errors.append("manifest pins must be an object")
@@ -202,6 +301,7 @@ def validate_run_provenance(
     )
 
     evidence: list[_JobEvidence] = []
+    receipts: dict[str, dict[str, Any]] = {}
     verified_jobs = 0
     verified_trials = 0
     for record in records:
@@ -210,7 +310,21 @@ def validate_run_provenance(
         if item is not None:
             evidence.append(item)
             verified_trials += item.verified_trials
-            if len(errors) == before and item.verified_trials == item.required_trials:
+            receipt = _validate_job_receipt(
+                root,
+                run,
+                manifest,
+                item,
+                errors,
+                required=True,
+            )
+            if receipt is not None:
+                receipts[item.job_name] = receipt
+            if (
+                receipt is not None
+                and len(errors) == before
+                and item.verified_trials == item.required_trials
+            ):
                 verified_jobs += 1
 
     commitment = _read_json_object(
@@ -219,9 +333,13 @@ def validate_run_provenance(
     commitment_sha256: str | None = None
     if commitment is not None:
         commitment_sha256 = _validate_commitment_shape(commitment, errors)
-        if not errors and len(evidence) == len(records):
+        if (
+            not errors
+            and len(evidence) == len(records)
+            and len(receipts) == len(records)
+        ):
             try:
-                observed = _build_commitment(root, run, manifest, evidence)
+                observed = _build_commitment(root, run, manifest, evidence, receipts)
             except (OSError, ValueError) as exc:
                 errors.append(f"unable to recompute prediction commitment: {exc}")
             else:
@@ -234,6 +352,7 @@ def validate_run_provenance(
         run,
         manifest,
         records,
+        receipts,
         commitment_sha256,
         errors,
     )
@@ -266,6 +385,8 @@ def _validate_job(
         errors.append(f"{context} manifest case/arm is invalid")
     if job_name is None:
         errors.append(f"{context} manifest job_name is invalid")
+    elif _SAFE_IDENTIFIER.fullmatch(job_name) is None:
+        errors.append(f"{context} manifest job_name contains unsafe characters")
     if expected_trials is None:
         errors.append(f"{context} expected_trials must be a positive integer")
     if job_name is None or expected_trials is None or arm is None:
@@ -308,13 +429,38 @@ def _validate_job(
         errors.append(f"{context} persona_paths must be a list")
         raw_personas = []
     persona_paths: list[str] = []
+    resolved_persona_paths: list[Path] = []
     for index, value in enumerate(raw_personas):
         try:
-            persona_paths.append(
-                _path_identity(value, root, f"{context} persona_paths[{index}]")
-            )
+            resolved = _manifest_path(value, root, f"{context} persona_paths[{index}]")
+            persona_paths.append(resolved.relative_to(root).as_posix())
+            resolved_persona_paths.append(resolved)
         except ValueError as exc:
             errors.append(str(exc))
+    raw_persona_digests = record.get("persona_sha256")
+    if not isinstance(raw_persona_digests, list) or len(raw_persona_digests) != len(
+        resolved_persona_paths
+    ):
+        errors.append(f"{context} persona_sha256 must align with persona_paths")
+    else:
+        for index, (persona, persona_digest) in enumerate(
+            zip(resolved_persona_paths, raw_persona_digests, strict=True)
+        ):
+            if (
+                not isinstance(persona_digest, str)
+                or _SHA256.fullmatch(persona_digest) is None
+            ):
+                errors.append(f"{context} persona_sha256[{index}] is invalid")
+                continue
+            try:
+                observed_persona_digest = hashlib.sha256(
+                    persona.read_bytes()
+                ).hexdigest()
+            except OSError as exc:
+                errors.append(f"{context} unable to read persona file: {exc}")
+                continue
+            if observed_persona_digest != persona_digest:
+                errors.append(f"{context} persona sha256 mismatch at index {index}")
 
     expected_configured, expected_trials_signatures = _expected_signatures(
         arm,
@@ -467,7 +613,9 @@ def _validate_job(
         case_id=case_id or "",
         arm=arm,
         job_name=job_name,
+        job_dir=job_dir,
         task_path=task_path,
+        persona_paths=tuple(resolved_persona_paths),
         trial_names=tuple(path.name for path in trial_dirs),
         files=tuple(base_files + trial_files),
         required_trials=expected_trials,
@@ -667,6 +815,8 @@ def _validate_trial(
     )
     if structured is not None:
         _validate_structured_output(structured, context, errors)
+    if survey is not None and structured is not None:
+        _validate_decision_evidence(survey, structured, context, errors)
 
     persona_meta_path = trial_dir / "persona_meta.json"
     if signature is not None and signature.persona_path is not None:
@@ -749,6 +899,107 @@ def _validate_structured_output(
         errors.append(f"{context} verifier structured fields must be nonempty")
 
 
+def _validate_decision_evidence(
+    survey: Mapping[str, Any],
+    structured: Mapping[str, Any],
+    context: str,
+    errors: list[str],
+) -> None:
+    """Require one identical decision across output, trajectory, and verifier."""
+    defects: list[str] = []
+    answers = survey.get("answers")
+    decision_answers = (
+        [
+            answer
+            for answer in answers
+            if isinstance(answer, dict) and answer.get("questionId") == "decision"
+        ]
+        if isinstance(answers, list)
+        else []
+    )
+    decision: str | None = None
+    if len(decision_answers) != 1:
+        defects.append("survey must contain exactly one decision answer")
+    else:
+        decision = _text(decision_answers[0].get("value"))
+        if decision is None:
+            defects.append("survey decision must be a nonempty string")
+
+    trajectory = survey.get("trajectory")
+    decision_events: list[Mapping[str, Any]] = []
+    if isinstance(trajectory, list):
+        for event in trajectory:
+            if not isinstance(event, dict) or event.get("action") != "answer_question":
+                continue
+            outcome = event.get("outcome")
+            if isinstance(outcome, dict) and outcome.get("questionId") == "decision":
+                decision_events.append(event)
+    if len(decision_events) != 1:
+        defects.append("trajectory must contain exactly one decision answer event")
+    else:
+        outcome = decision_events[0].get("outcome")
+        trajectory_value = (
+            _text(outcome.get("value")) if isinstance(outcome, dict) else None
+        )
+        if trajectory_value is None or trajectory_value != decision:
+            defects.append("trajectory decision differs from survey decision")
+
+    verifier_values: list[str | None] = []
+    fields = structured.get("fields")
+    field_matches: list[Mapping[str, Any]] = []
+    if isinstance(fields, list):
+        field_matches = [
+            field
+            for field in fields
+            if isinstance(field, dict)
+            and field.get("key") == "question.decision.response"
+            and field.get("role") == "primary"
+        ]
+    if len(field_matches) > 1:
+        defects.append("verifier contains duplicate primary decision fields")
+    elif len(field_matches) == 1:
+        verifier_values.append(_text(field_matches[0].get("value")))
+
+    contexts = structured.get("contexts")
+    decision_contexts = (
+        [
+            item
+            for item in contexts
+            if isinstance(item, dict) and item.get("key") == "question.decision"
+        ]
+        if isinstance(contexts, list)
+        else []
+    )
+    if len(decision_contexts) > 1:
+        defects.append("verifier contains duplicate decision contexts")
+    elif len(decision_contexts) == 1:
+        facets = decision_contexts[0].get("facets")
+        facet_matches = (
+            [
+                facet
+                for facet in facets
+                if isinstance(facet, dict)
+                and facet.get("key") == "response"
+                and facet.get("role") == "primary"
+            ]
+            if isinstance(facets, list)
+            else []
+        )
+        if len(facet_matches) > 1:
+            defects.append("verifier contains duplicate primary decision facets")
+        elif len(facet_matches) == 1:
+            verifier_values.append(_text(facet_matches[0].get("value")))
+
+    if not verifier_values:
+        defects.append("verifier contains no primary decision response")
+    elif any(value is None or value != decision for value in verifier_values):
+        defects.append("verifier decision differs from survey decision")
+
+    errors.extend(
+        f"{context} decision evidence mismatch: {defect}" for defect in defects
+    )
+
+
 def _agent_signature(
     value: object,
     root: Path,
@@ -781,11 +1032,138 @@ def _agent_signature(
     return _AgentSignature(name, model, version, reasoning, persona)
 
 
+def _job_receipt_path(run: Path, job_name: str) -> Path:
+    if _SAFE_IDENTIFIER.fullmatch(job_name) is None:
+        raise ValueError("job receipt name contains unsafe characters")
+    return run / RECEIPTS_DIR_NAME / f"{job_name}.json"
+
+
+def _build_job_receipt(
+    root: Path,
+    run: Path,
+    manifest: Mapping[str, Any],
+    evidence: _JobEvidence,
+) -> dict[str, Any]:
+    paths: dict[str, Path] = {}
+
+    def add(path: Path, name: str) -> None:
+        resolved = path.resolve()
+        relative = _relative_to_root(resolved, root, name)
+        if not resolved.is_file() or resolved.is_symlink():
+            raise ValueError(f"{name} is missing or not a regular file: {relative}")
+        paths[relative] = resolved
+
+    manifest_path = run / "manifest.json"
+    add(manifest_path, "job receipt manifest")
+    for path in evidence.files:
+        add(path, "job receipt evidence")
+    for path in evidence.persona_paths:
+        add(path, "job receipt persona")
+    for tree, name in (
+        (evidence.task_path, "job receipt task tree"),
+        (evidence.job_dir, "job receipt Harbor output"),
+    ):
+        try:
+            members = sorted(tree.rglob("*"))
+        except OSError as exc:
+            raise ValueError(f"unable to inspect {name}: {exc}") from exc
+        for member in members:
+            if member.is_symlink():
+                raise ValueError(f"{name} contains symlink: {member}")
+            if member.is_file():
+                add(member, name)
+
+    files: list[dict[str, Any]] = []
+    for relative, path in sorted(paths.items()):
+        data = path.read_bytes()
+        files.append(
+            {
+                "path": relative,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            }
+        )
+    manifest_relative = _relative_to_root(manifest_path, root, "job receipt manifest")
+    manifest_entry = next(item for item in files if item["path"] == manifest_relative)
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "algorithm": "sha256",
+        "experiment_id": manifest.get("experiment_id"),
+        "case_id": evidence.case_id,
+        "arm": evidence.arm,
+        "job_name": evidence.job_name,
+        "manifest_sha256": manifest_entry["sha256"],
+        "task_sha256": task_tree_sha256(evidence.task_path),
+        "trial_names": list(evidence.trial_names),
+        "files": files,
+    }
+    payload["root_sha256"] = hashlib.sha256(_canonical_json(payload)).hexdigest()
+    return payload
+
+
+def _validate_job_receipt(
+    root: Path,
+    run: Path,
+    manifest: Mapping[str, Any],
+    evidence: _JobEvidence,
+    errors: list[str],
+    *,
+    required: bool,
+) -> dict[str, Any] | None:
+    try:
+        path = _job_receipt_path(run, evidence.job_name)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return None
+    if not path.exists() and not path.is_symlink():
+        if required:
+            errors.append(f"missing job receipt for {evidence.case_id}/{evidence.arm}")
+        return None
+    receipt = _read_json_object(path, "job receipt", errors)
+    if receipt is None:
+        return None
+    before = len(errors)
+    _validate_job_receipt_shape(receipt, errors)
+    try:
+        expected = _build_job_receipt(root, run, manifest, evidence)
+    except (OSError, ValueError) as exc:
+        errors.append(f"unable to recompute job receipt: {exc}")
+        return None
+    if receipt != expected:
+        errors.append(
+            f"job receipt for {evidence.case_id}/{evidence.arm} "
+            "does not match current artifacts"
+        )
+    if len(errors) != before:
+        return None
+    return receipt
+
+
+def _validate_job_receipt_shape(
+    receipt: Mapping[str, Any], errors: list[str]
+) -> str | None:
+    if set(receipt) != _JOB_RECEIPT_FIELDS:
+        errors.append("job receipt fields are invalid")
+        return None
+    if receipt.get("schema_version") != "1.0" or receipt.get("algorithm") != "sha256":
+        errors.append("job receipt algorithm/schema mismatch")
+    digest = _text(receipt.get("root_sha256"))
+    if digest is None or _SHA256.fullmatch(digest) is None:
+        errors.append("job receipt root_sha256 is invalid")
+        return None
+    unsigned = dict(receipt)
+    unsigned.pop("root_sha256", None)
+    if hashlib.sha256(_canonical_json(unsigned)).hexdigest() != digest:
+        errors.append("job receipt root digest is invalid")
+    return digest
+
+
 def _build_commitment(
     root: Path,
     run: Path,
     manifest: Mapping[str, Any],
     evidence: Sequence[_JobEvidence],
+    receipts: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     paths: dict[str, Path] = {}
 
@@ -799,6 +1177,11 @@ def _build_commitment(
     add(run / "manifest.json")
     task_hashes: dict[str, str] = {}
     for item in evidence:
+        receipt = receipts.get(item.job_name)
+        if receipt is None:
+            raise ValueError(f"missing job receipt for {item.job_name!r}")
+        receipt_path = _job_receipt_path(run, item.job_name)
+        add(receipt_path)
         for path in item.files:
             add(path)
         task_relative = _relative_to_root(item.task_path, root, "task tree")
@@ -855,6 +1238,10 @@ def _build_commitment(
                 "arm": item.arm,
                 "job_name": item.job_name,
                 "trial_names": list(item.trial_names),
+                "receipt_path": _relative_to_root(
+                    _job_receipt_path(run, item.job_name), root, "job receipt"
+                ),
+                "receipt_sha256": receipts[item.job_name]["root_sha256"],
             }
             for item in evidence
         ],
@@ -891,6 +1278,7 @@ def _validate_run_state(
     run: Path,
     manifest: Mapping[str, Any],
     records: Sequence[Mapping[str, Any]],
+    receipts: Mapping[str, Mapping[str, Any]],
     commitment_sha256: str | None,
     errors: list[str],
 ) -> None:
@@ -925,6 +1313,10 @@ def _validate_run_state(
             or not _text(job.get("finished_at"))
         ):
             errors.append(f"run-state job {index} is not completed")
+        receipt = receipts.get(str(job.get("job_name")))
+        expected_receipt = receipt.get("root_sha256") if receipt else None
+        if job.get("receipt_sha256") != expected_receipt:
+            errors.append(f"run-state job {index} receipt digest mismatch")
     if observed != expected:
         errors.append("run-state job mapping differs from manifest")
 
@@ -948,6 +1340,18 @@ def _manifest_jobs(
     if len(names) != len(set(names)):
         errors.append("manifest contains duplicate job_name values")
     return records
+
+
+def _validate_manifest_gate_policy(
+    manifest: Mapping[str, Any], root: Path, errors: list[str]
+) -> None:
+    try:
+        validate_gate_digest(
+            root / "configs/persona-backtest/gates.yaml",
+            manifest.get("gates_sha256"),
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
 
 
 def _resolve_roots(run_dir: Path, repo_root: Path | None) -> tuple[Path, Path]:
@@ -1098,6 +1502,33 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _exclusive_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Create a receipt once; leave any existing evidence byte-for-byte intact."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise ValueError(f"job receipt already exists: {path}") from exc
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        # A partial create is intentionally not replaced; subsequent validation
+        # fails closed rather than silently redefining the evidence boundary.
+        raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _report(

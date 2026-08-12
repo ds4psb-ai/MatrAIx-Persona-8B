@@ -10,6 +10,7 @@ import yaml
 from tools.persona_backtest import scoring as scoring_module
 from tools.persona_backtest.provenance import (
     ProvenanceReport,
+    seal_job_provenance,
     task_tree_sha256,
     validate_run_provenance as real_validate_run_provenance,
     write_prediction_commitment,
@@ -169,7 +170,11 @@ def _write_trial(
             "sourceArtifacts": {"surveyResult": "/app/output/survey_result.json"},
             "contexts": [{"key": "question.decision"}],
             "fields": [
-                {"key": "question.decision.response", "value": trajectory_value}
+                {
+                    "key": "question.decision.response",
+                    "role": "primary",
+                    "value": trajectory_value,
+                }
             ],
         },
     )
@@ -192,8 +197,12 @@ def _agent(persona_path: str | None) -> dict[str, object]:
 
 
 def _finalize_fixture(root: Path, run_dir: Path) -> None:
-    commitment = write_prediction_commitment(run_dir, repo_root=root)
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    receipts = {
+        job["job_name"]: seal_job_provenance(run_dir, job["job_name"], repo_root=root)
+        for job in manifest["jobs"]
+    }
+    commitment = write_prediction_commitment(run_dir, repo_root=root)
     _write_json(
         run_dir / "run-state.json",
         {
@@ -214,6 +223,7 @@ def _finalize_fixture(root: Path, run_dir: Path) -> None:
                     "started_at": "2026-08-13T00:00:00Z",
                     "finished_at": "2026-08-13T00:01:00Z",
                     "return_code": 0,
+                    "receipt_sha256": receipts[job["job_name"]]["root_sha256"],
                 }
                 for job in manifest["jobs"]
             ],
@@ -245,6 +255,13 @@ def _materialize_scoring_fixture(
     full_provenance: bool = False,
 ) -> tuple[Path, Path, Path]:
     run_dir = root / "runs" / mode
+    gates_path = root / "configs/persona-backtest/gates.yaml"
+    gates_path.parent.mkdir(parents=True, exist_ok=True)
+    gates_path.write_bytes(
+        (
+            Path(__file__).resolve().parents[2] / "configs/persona-backtest/gates.yaml"
+        ).read_bytes()
+    )
     labels_path = root / "sealed" / f"{mode}.json"
     report_path = run_dir / "report.json"
     labels_cases: list[dict[str, object]] = []
@@ -294,6 +311,7 @@ def _materialize_scoring_fixture(
             relative_jobs_dir = jobs_dir.relative_to(root).as_posix()
             relative_task_path = task_path.relative_to(root).as_posix()
             persona_paths: list[str] = []
+            persona_sha256: list[str] = []
             if full_provenance and arm != "none":
                 for trial_index in range(trials):
                     persona_path = (
@@ -310,6 +328,9 @@ def _materialize_scoring_fixture(
                         encoding="utf-8",
                     )
                     persona_paths.append(persona_path.as_posix())
+                    persona_sha256.append(
+                        hashlib.sha256(absolute_persona.read_bytes()).hexdigest()
+                    )
             agents = (
                 [_agent(persona_path) for persona_path in persona_paths]
                 if persona_paths
@@ -412,6 +433,7 @@ def _materialize_scoring_fixture(
                     ).hexdigest(),
                     "expected_trials": trials,
                     "persona_paths": persona_paths,
+                    "persona_sha256": persona_sha256,
                 }
             )
 
@@ -429,6 +451,7 @@ def _materialize_scoring_fixture(
             "pins": PINS,
             "seed": 20260813,
             "concurrency": 2,
+            "gates_sha256": hashlib.sha256(gates_path.read_bytes()).hexdigest(),
             "label_sha256": hashlib.sha256(labels_path.read_bytes()).hexdigest(),
             "jobs": jobs,
         },
@@ -840,6 +863,56 @@ def test_task_contract_is_validated_before_labels_are_opened(tmp_path: Path) -> 
 
     assert report.status == "FAIL"
     assert any("invalid questionnaire" in reason for reason in report.reasons)
+    assert not any("labels" in reason for reason in report.reasons)
+    assert persisted["integrity"]["label_sha256_match"] is None
+    assert persisted["integrity"]["observed_label_sha256"] is None
+
+
+def test_gate_digest_drift_is_rejected_before_labels_are_opened(
+    tmp_path: Path,
+) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="gate-drift-before-labels", case_count=1
+    )
+    gates = tmp_path / "configs/persona-backtest/gates.yaml"
+    gates.write_bytes(gates.read_bytes() + b"\n# changed after prepare\n")
+    labels_path.unlink()
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    persisted = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert report.status == "FAIL"
+    assert any("gates sha256 mismatch" in reason for reason in report.reasons)
+    assert not any("labels" in reason for reason in report.reasons)
+    assert persisted["integrity"]["label_sha256_match"] is None
+    assert persisted["integrity"]["observed_label_sha256"] is None
+
+
+def test_persona_digest_drift_is_rejected_before_labels_are_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        scoring_module, "validate_run_provenance", real_validate_run_provenance
+    )
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path,
+        mode="persona-drift-before-labels",
+        case_count=2,
+        trials=1,
+        full_provenance=True,
+    )
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    persona_path = tmp_path / next(
+        job["persona_paths"][0] for job in manifest["jobs"] if job["arm"] == "matched"
+    )
+    persona_path.write_bytes(persona_path.read_bytes() + b"persona_id: mallory\n")
+    labels_path.unlink()
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    persisted = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert report.status == "FAIL"
+    assert any("persona sha256 mismatch" in reason for reason in report.reasons)
     assert not any("labels" in reason for reason in report.reasons)
     assert persisted["integrity"]["label_sha256_match"] is None
     assert persisted["integrity"]["observed_label_sha256"] is None

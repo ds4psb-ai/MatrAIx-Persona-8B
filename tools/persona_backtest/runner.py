@@ -14,7 +14,9 @@ from typing import Any, Callable, Mapping
 
 import yaml
 
+from tools.persona_backtest.policy import validate_gate_digest
 from tools.persona_backtest.provenance import (
+    seal_job_provenance,
     task_tree_sha256,
     validate_job_provenance,
     write_prediction_commitment,
@@ -28,6 +30,7 @@ _MANIFEST_KEYS = {
     "pins",
     "seed",
     "concurrency",
+    "gates_sha256",
     "label_sha256",
     "jobs",
 }
@@ -43,6 +46,7 @@ _JOB_KEYS = {
     "config_sha256",
     "expected_trials",
     "persona_paths",
+    "persona_sha256",
 }
 _EXPECTED_PINS: Mapping[str, object] = {
     "schema_version": "1.0",
@@ -93,6 +97,7 @@ class _PreparedJob:
     config_argument: str
     expected_trials: int
     persona_paths: tuple[Path, ...]
+    persona_sha256: tuple[str, ...]
 
     @property
     def output_dir(self) -> Path:
@@ -130,7 +135,16 @@ def run_jobs(
     state_path = destination / "run-state.json"
 
     for job in jobs:
-        if resume and _completion_error(job, destination, root) is None:
+        if (
+            resume
+            and _completion_error(job, destination, root, require_receipt=True) is None
+        ):
+            receipt_report = validate_job_provenance(
+                destination,
+                job.job_name,
+                repo_root=root,
+                require_receipt=True,
+            )
             now = _timestamp()
             state["jobs"].append(
                 {
@@ -141,6 +155,7 @@ def run_jobs(
                     "started_at": None,
                     "finished_at": now,
                     "return_code": 0,
+                    "receipt_sha256": receipt_report.commitment_sha256,
                 }
             )
             state["updated_at"] = now
@@ -149,6 +164,9 @@ def run_jobs(
 
         if job.output_dir.exists() or job.output_dir.is_symlink():
             _archive_output(job.output_dir)
+        receipt_path = destination / "receipts" / f"{job.job_name}.json"
+        if receipt_path.exists() or receipt_path.is_symlink():
+            _archive_output(receipt_path)
 
         entry: dict[str, Any] = {
             "case_id": job.case_id,
@@ -188,12 +206,26 @@ def run_jobs(
             process_error = f"unable to launch Harbor: {exc}"
 
         if return_code == 0:
-            incomplete = _completion_error(job, destination, root)
+            incomplete = _completion_error(
+                job, destination, root, require_receipt=False
+            )
             if incomplete is not None:
                 return_code = 1
                 process_error = (
                     "Harbor returned zero but the expected output is incomplete"
                 )
+            else:
+                try:
+                    receipt = seal_job_provenance(
+                        destination,
+                        job.job_name,
+                        repo_root=root,
+                    )
+                except (OSError, ValueError) as exc:
+                    return_code = 1
+                    process_error = f"unable to seal job receipt: {exc}"
+                else:
+                    entry["receipt_sha256"] = receipt["root_sha256"]
 
         finished_at = _timestamp()
         entry["status"] = "completed" if return_code == 0 else "failed"
@@ -247,6 +279,10 @@ def _preflight(
         or manifest["concurrency"] <= 0
     ):
         raise ValueError("manifest concurrency must be a positive integer")
+    validate_gate_digest(
+        root / "configs/persona-backtest/gates.yaml",
+        manifest["gates_sha256"],
+    )
     label_digest = manifest["label_sha256"]
     if (
         not isinstance(label_digest, str)
@@ -331,6 +367,26 @@ def _parse_job(
         _resolve_manifest_path(path, root, f"jobs[{index}].persona_paths")[0]
         for path in raw_personas
     )
+    raw_persona_digests = value["persona_sha256"]
+    if not isinstance(raw_persona_digests, list) or len(raw_persona_digests) != len(
+        personas
+    ):
+        raise ValueError(f"jobs[{index}].persona_sha256 must align with persona_paths")
+    persona_digests: list[str] = []
+    for persona_index, (persona, digest) in enumerate(
+        zip(personas, raw_persona_digests, strict=True)
+    ):
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError(
+                f"jobs[{index}].persona_sha256[{persona_index}] is invalid"
+            )
+        try:
+            observed = hashlib.sha256(persona.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError(f"unable to read persona file: {persona}") from exc
+        if observed != digest:
+            raise ValueError(f"persona sha256 mismatch for {job_name!r}")
+        persona_digests.append(digest)
 
     expected_digest = value["config_sha256"]
     if (
@@ -358,6 +414,7 @@ def _parse_job(
         config_argument=config_argument,
         expected_trials=expected_trials,
         persona_paths=personas,
+        persona_sha256=tuple(persona_digests),
     )
     _validate_job_relationships(job, index)
     _validate_job_config(job, config_bytes, pins, root)
@@ -460,7 +517,13 @@ def _validate_job_config(
         raise ValueError(f"config persona paths mismatch for {job.job_name!r}")
 
 
-def _completion_error(job: _PreparedJob, run_dir: Path, root: Path) -> str | None:
+def _completion_error(
+    job: _PreparedJob,
+    run_dir: Path,
+    root: Path,
+    *,
+    require_receipt: bool,
+) -> str | None:
     result_path = job.output_dir / "result.json"
     try:
         result = _read_json_object(result_path, "Harbor job result")
@@ -508,6 +571,7 @@ def _completion_error(job: _PreparedJob, run_dir: Path, root: Path) -> str | Non
         run_dir,
         job.job_name,
         repo_root=root,
+        require_receipt=require_receipt,
     )
     if not provenance.ok:
         return provenance.errors[0]

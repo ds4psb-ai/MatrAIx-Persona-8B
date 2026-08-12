@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from tools.persona_backtest.provenance import (
+    seal_job_provenance,
     validate_job_provenance,
     validate_run_provenance,
     write_prediction_commitment,
@@ -214,7 +215,13 @@ def _materialize_job(
             },
             "sourceArtifacts": {"surveyResult": "/app/output/survey_result.json"},
             "contexts": [{"key": "question.decision"}],
-            "fields": [{"key": "question.decision.response", "value": answer}],
+            "fields": [
+                {
+                    "key": "question.decision.response",
+                    "role": "primary",
+                    "value": answer,
+                }
+            ],
         },
     )
     (trial_dir / "verifier/reward.txt").write_text("1\n", encoding="utf-8")
@@ -239,11 +246,23 @@ def _materialize_job(
         "config_sha256": hashlib.sha256(absolute_config.read_bytes()).hexdigest(),
         "expected_trials": 1,
         "persona_paths": [persona_path] if persona_path is not None else [],
+        "persona_sha256": (
+            [hashlib.sha256((root / persona_path).read_bytes()).hexdigest()]
+            if persona_path is not None
+            else []
+        ),
     }
 
 
 def _materialize_run(root: Path) -> Path:
     run_dir = root / "runs/fixture"
+    gates = root / "configs/persona-backtest/gates.yaml"
+    gates.parent.mkdir(parents=True, exist_ok=True)
+    gates.write_bytes(
+        (
+            Path(__file__).resolve().parents[2] / "configs/persona-backtest/gates.yaml"
+        ).read_bytes()
+    )
     persona = root / "personas/alex.yaml"
     persona.parent.mkdir(parents=True, exist_ok=True)
     persona.write_text("schema_version: v2\npersona_id: alex\n", encoding="utf-8")
@@ -273,6 +292,7 @@ def _materialize_run(root: Path) -> Path:
             "pins": PINS,
             "seed": 20260813,
             "concurrency": 1,
+            "gates_sha256": hashlib.sha256(gates.read_bytes()).hexdigest(),
             "label_sha256": "a" * 64,
             "jobs": jobs,
         },
@@ -302,6 +322,11 @@ def _complete_state(run_dir: Path, commitment_sha256: str) -> None:
                     "started_at": "2026-08-13T00:00:00Z",
                     "finished_at": "2026-08-13T01:00:00Z",
                     "return_code": 0,
+                    "receipt_sha256": json.loads(
+                        (run_dir / "receipts" / f"{job['job_name']}.json").read_text(
+                            encoding="utf-8"
+                        )
+                    )["root_sha256"],
                 }
                 for job in manifest["jobs"]
             ],
@@ -310,6 +335,9 @@ def _complete_state(run_dir: Path, commitment_sha256: str) -> None:
 
 
 def _finalize(root: Path, run_dir: Path) -> str:
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    for job in manifest["jobs"]:
+        seal_job_provenance(run_dir, str(job["job_name"]), repo_root=root)
     commitment = write_prediction_commitment(run_dir, repo_root=root)
     digest = commitment["root_sha256"]
     assert isinstance(digest, str)
@@ -323,6 +351,9 @@ def test_commitment_is_deterministic_and_validates_full_execution(
     """Catch commitment nondeterminism or metadata-only completion checks."""
     run_dir = _materialize_run(tmp_path)
 
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    for job in manifest["jobs"]:
+        seal_job_provenance(run_dir, str(job["job_name"]), repo_root=tmp_path)
     first = write_prediction_commitment(run_dir, repo_root=tmp_path)
     second = write_prediction_commitment(run_dir, repo_root=tmp_path)
     assert first == second
@@ -349,6 +380,23 @@ def test_commitment_is_deterministic_and_validates_full_execution(
         "jobs",
         "files",
         "root_sha256",
+    }
+    assert {
+        job["job_name"]: (
+            job["receipt_path"],
+            job["receipt_sha256"],
+        )
+        for job in persisted["jobs"]
+    } == {
+        job["job_name"]: (
+            f"runs/fixture/receipts/{job['job_name']}.json",
+            json.loads(
+                (run_dir / "receipts" / f"{job['job_name']}.json").read_text(
+                    encoding="utf-8"
+                )
+            )["root_sha256"],
+        )
+        for job in manifest["jobs"]
     }
 
 
@@ -454,7 +502,12 @@ def test_commitment_detects_task_edits_and_arm_result_swaps(tmp_path: Path) -> N
 
     report = validate_run_provenance(run_dir, repo_root=tmp_path)
     assert report.ok is False
-    assert any("commitment" in error for error in report.errors)
+    assert any(
+        "commitment" in error
+        or "job receipt" in error
+        or "decision evidence mismatch" in error
+        for error in report.errors
+    )
 
 
 def test_run_state_must_cover_every_manifest_job(tmp_path: Path) -> None:
@@ -490,3 +543,165 @@ def test_single_job_validation_does_not_require_labels_or_run_state(
     assert report.required_trials == 1
     assert report.verified_trials == 1
     assert not (run_dir / "run-state.json").exists()
+
+
+@pytest.mark.parametrize(
+    "surface", ["trajectory", "structured_field", "structured_facet"]
+)
+def test_decision_must_match_trajectory_and_structured_output(
+    tmp_path: Path, surface: str
+) -> None:
+    """Catch a valid-looking survey result unsupported by its verifier evidence."""
+    run_dir = _materialize_run(tmp_path)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    job = manifest["jobs"][0]
+    job_dir = tmp_path / job["jobs_dir"] / job["job_name"]
+    trial_dir = next(path for path in job_dir.iterdir() if path.is_dir())
+
+    if surface == "trajectory":
+        survey_path = trial_dir / "artifacts/app/output/survey_result.json"
+        survey = json.loads(survey_path.read_text(encoding="utf-8"))
+        survey["trajectory"][0]["outcome"]["value"] = "decline"
+        _write_json(survey_path, survey)
+    else:
+        structured_path = trial_dir / "verifier/structured_output.json"
+        structured = json.loads(structured_path.read_text(encoding="utf-8"))
+        if surface == "structured_field":
+            structured["fields"][0]["value"] = "decline"
+        else:
+            structured["fields"] = []
+            structured["contexts"] = [
+                {
+                    "key": "question.decision",
+                    "contextType": "question_response",
+                    "facets": [
+                        {
+                            "key": "response",
+                            "role": "primary",
+                            "value": "decline",
+                        }
+                    ],
+                }
+            ]
+        _write_json(structured_path, structured)
+
+    report = validate_job_provenance(run_dir, str(job["job_name"]), repo_root=tmp_path)
+    assert report.ok is False
+    assert any("decision evidence mismatch" in error for error in report.errors)
+
+
+def test_precommit_survey_swap_is_rejected_by_semantic_evidence(tmp_path: Path) -> None:
+    """Catch a finalizer blessing arm-swapped surveys before any commitment exists."""
+    run_dir = _materialize_run(tmp_path)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    first, second = manifest["jobs"]
+    first_trial = next(
+        path
+        for path in (tmp_path / first["jobs_dir"] / first["job_name"]).iterdir()
+        if path.is_dir()
+    )
+    second_trial = next(
+        path
+        for path in (tmp_path / second["jobs_dir"] / second["job_name"]).iterdir()
+        if path.is_dir()
+    )
+    first_survey = first_trial / "artifacts/app/output/survey_result.json"
+    second_survey = second_trial / "artifacts/app/output/survey_result.json"
+    first_bytes = first_survey.read_bytes()
+    first_survey.write_bytes(second_survey.read_bytes())
+    second_survey.write_bytes(first_bytes)
+
+    with pytest.raises(ValueError, match="decision evidence mismatch"):
+        write_prediction_commitment(run_dir, repo_root=tmp_path)
+
+
+def test_job_receipt_seals_artifacts_before_later_jobs_finish(tmp_path: Path) -> None:
+    """Catch terminal commitment blessing edits made after an earlier job completed."""
+    run_dir = _materialize_run(tmp_path)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    first, second = manifest["jobs"]
+
+    first_receipt = seal_job_provenance(
+        run_dir, str(first["job_name"]), repo_root=tmp_path
+    )
+    assert first_receipt["root_sha256"]
+    receipt_path = run_dir / "receipts" / f"{first['job_name']}.json"
+    before = receipt_path.read_bytes()
+
+    first_job = tmp_path / first["jobs_dir"] / first["job_name"]
+    first_trial = next(path for path in first_job.iterdir() if path.is_dir())
+    survey_path = first_trial / "artifacts/app/output/survey_result.json"
+    survey = json.loads(survey_path.read_text(encoding="utf-8"))
+    survey["answers"][0]["value"] = "decline"
+    survey["trajectory"][0]["outcome"]["value"] = "decline"
+    structured_path = first_trial / "verifier/structured_output.json"
+    structured = json.loads(structured_path.read_text(encoding="utf-8"))
+    structured["fields"][0]["value"] = "decline"
+    _write_json(survey_path, survey)
+    _write_json(structured_path, structured)
+
+    seal_job_provenance(run_dir, str(second["job_name"]), repo_root=tmp_path)
+    with pytest.raises(ValueError, match="job receipt.*current artifacts"):
+        write_prediction_commitment(run_dir, repo_root=tmp_path)
+    assert receipt_path.read_bytes() == before
+
+
+def test_existing_job_receipt_is_validated_not_rewritten(tmp_path: Path) -> None:
+    """Catch resume silently replacing the evidence boundary it must verify."""
+    run_dir = _materialize_run(tmp_path)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    job = manifest["jobs"][0]
+    seal_job_provenance(run_dir, str(job["job_name"]), repo_root=tmp_path)
+    receipt_path = run_dir / "receipts" / f"{job['job_name']}.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["root_sha256"] = "0" * 64
+    _write_json(receipt_path, receipt)
+    before = receipt_path.read_bytes()
+
+    with pytest.raises(ValueError, match="job receipt"):
+        seal_job_provenance(run_dir, str(job["job_name"]), repo_root=tmp_path)
+    assert receipt_path.read_bytes() == before
+
+
+def test_persona_content_drift_cannot_be_sealed_or_finalized(tmp_path: Path) -> None:
+    """Catch receipts blessing persona contents changed after prepare."""
+    run_dir = _materialize_run(tmp_path)
+    persona = tmp_path / "personas/alex.yaml"
+    persona.write_text("schema_version: v2\npersona_id: mallory\n", encoding="utf-8")
+
+    report = validate_job_provenance(
+        run_dir,
+        "fixture__case-0__matched",
+        repo_root=tmp_path,
+    )
+    assert report.ok is False
+    assert any("persona sha256 mismatch" in error for error in report.errors)
+    with pytest.raises(ValueError, match="persona sha256 mismatch"):
+        seal_job_provenance(
+            run_dir,
+            "fixture__case-0__matched",
+            repo_root=tmp_path,
+        )
+    with pytest.raises(ValueError, match="persona sha256 mismatch"):
+        write_prediction_commitment(run_dir, repo_root=tmp_path)
+
+
+def test_gate_policy_drift_fails_provenance_before_scoring(tmp_path: Path) -> None:
+    """Catch finalization blessing thresholds changed after prepare."""
+    run_dir = _materialize_run(tmp_path)
+    gates = tmp_path / "configs/persona-backtest/gates.yaml"
+    gates.write_bytes(gates.read_bytes() + b"\n# changed after prepare\n")
+
+    report = validate_job_provenance(
+        run_dir,
+        "fixture__case-0__matched",
+        repo_root=tmp_path,
+    )
+    assert report.ok is False
+    assert any("gates sha256 mismatch" in error for error in report.errors)
+    with pytest.raises(ValueError, match="gates sha256 mismatch"):
+        seal_job_provenance(
+            run_dir,
+            "fixture__case-0__matched",
+            repo_root=tmp_path,
+        )

@@ -11,7 +11,10 @@ import pytest
 import yaml
 
 from tools.persona_backtest.runner import run_jobs
-from tools.persona_backtest.provenance import validate_run_provenance
+from tools.persona_backtest.provenance import (
+    seal_job_provenance,
+    validate_run_provenance,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -51,15 +54,21 @@ def _materialize_run(
     *,
     job_count: int = 2,
     run_relative: Path = Path("persona-backtest-runs/fixture"),
+    with_persona: bool = False,
 ) -> Path:
     lock_path = repo / "configs/persona-backtest/lock.json"
     _write_json(lock_path, LOCK)
+    gates_path = repo / "configs/persona-backtest/gates.yaml"
+    gates_path.parent.mkdir(parents=True, exist_ok=True)
+    gates_path.write_bytes(
+        (PROJECT_ROOT / "configs/persona-backtest/gates.yaml").read_bytes()
+    )
     run_dir = repo / run_relative
     jobs_relative = run_relative / "jobs"
     jobs: list[dict[str, object]] = []
     for index in range(job_count):
         case_id = f"case-{index}"
-        arm = "none"
+        arm = "matched" if with_persona else "none"
         job_name = f"fixture__{case_id}__{arm}"
         task_path = run_dir / "tasks" / case_id
         task_path.mkdir(parents=True, exist_ok=True)
@@ -67,19 +76,36 @@ def _materialize_run(
             f"Choose for {case_id}.\n", encoding="utf-8"
         )
         config_path = run_dir / "configs" / f"{case_id}.{arm}.yaml"
+        persona_path = Path("personas") / f"persona-{index}.yaml"
+        persona_sha256: list[str] = []
+        if with_persona:
+            absolute_persona = repo / persona_path
+            absolute_persona.parent.mkdir(parents=True, exist_ok=True)
+            absolute_persona.write_text(
+                f"schema_version: v2\npersona_id: persona-{index}\n",
+                encoding="utf-8",
+            )
+            persona_sha256.append(
+                hashlib.sha256(absolute_persona.read_bytes()).hexdigest()
+            )
         config = {
             "job_name": job_name,
             "jobs_dir": jobs_relative.as_posix(),
-            "n_attempts": 2,
+            "n_attempts": 1 if with_persona else 2,
             "n_concurrent_trials": 1,
             "environment": {"type": "docker", "delete": False},
             "agents": [
                 {
-                    "name": "codex",
+                    "name": "persona-codex" if with_persona else "codex",
                     "model_name": "openai/gpt-5.6-sol",
                     "kwargs": {
                         "version": "0.145.0",
                         "reasoning_effort": "ultra",
+                        **(
+                            {"persona_path": persona_path.as_posix()}
+                            if with_persona
+                            else {}
+                        ),
                     },
                 }
             ],
@@ -94,15 +120,16 @@ def _materialize_run(
             {
                 "case_id": case_id,
                 "arm": arm,
-                "donor_case_id": None,
+                "donor_case_id": case_id if with_persona else None,
                 "job_name": job_name,
                 "jobs_dir": jobs_relative.as_posix(),
                 "task_path": (run_relative / "tasks" / case_id).as_posix(),
                 "task_sha256": _task_digest(task_path),
                 "config_path": config_relative.as_posix(),
                 "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
-                "expected_trials": 2,
-                "persona_paths": [],
+                "expected_trials": 1 if with_persona else 2,
+                "persona_paths": [persona_path.as_posix()] if with_persona else [],
+                "persona_sha256": persona_sha256,
             }
         )
 
@@ -114,6 +141,7 @@ def _materialize_run(
             "pins": LOCK,
             "seed": 20260813,
             "concurrency": 1,
+            "gates_sha256": hashlib.sha256(gates_path.read_bytes()).hexdigest(),
             "label_sha256": "a" * 64,
             "jobs": jobs,
         },
@@ -241,7 +269,13 @@ def _write_complete_job(job_dir: Path, *, expected_trials: int = 2) -> None:
                 },
                 "sourceArtifacts": {"surveyResult": "/app/output/survey_result.json"},
                 "contexts": [{"key": "question.decision"}],
-                "fields": [{"key": "question.decision.response", "value": "adopt"}],
+                "fields": [
+                    {
+                        "key": "question.decision.response",
+                        "role": "primary",
+                        "value": "adopt",
+                    }
+                ],
             },
         )
         reward = trial_dir / "verifier/reward.txt"
@@ -411,6 +445,47 @@ def test_runner_rejects_drift_before_launch(tmp_path: Path, defect: str) -> None
     assert not (run_dir / "run-state.json").exists()
 
 
+def test_runner_rejects_persona_content_drift_before_launch(tmp_path: Path) -> None:
+    """Catch sealing already-mutated persona bytes under their unchanged path."""
+    repo = tmp_path / "lab"
+    run_dir = _materialize_run(repo, job_count=1, with_persona=True)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    persona_path = repo / manifest["jobs"][0]["persona_paths"][0]
+    persona_path.write_text(
+        "schema_version: v2\npersona_id: mallory\n", encoding="utf-8"
+    )
+    calls: list[object] = []
+
+    with pytest.raises(ValueError, match="persona sha256 mismatch"):
+        run_jobs(
+            run_dir,
+            repo_root=repo,
+            command_runner=lambda *args, **kwargs: calls.append((args, kwargs)),
+        )
+
+    assert calls == []
+    assert not (run_dir / "run-state.json").exists()
+
+
+def test_runner_rejects_gate_policy_drift_before_launch(tmp_path: Path) -> None:
+    """Catch executing under thresholds changed after the run was prepared."""
+    repo = tmp_path / "lab"
+    run_dir = _materialize_run(repo, job_count=1)
+    gates = repo / "configs/persona-backtest/gates.yaml"
+    gates.write_bytes(gates.read_bytes() + b"\n# changed\n")
+    calls: list[object] = []
+
+    with pytest.raises(ValueError, match="gates sha256 mismatch"):
+        run_jobs(
+            run_dir,
+            repo_root=repo,
+            command_runner=lambda *args, **kwargs: calls.append((args, kwargs)),
+        )
+
+    assert calls == []
+    assert not (run_dir / "run-state.json").exists()
+
+
 def test_runner_stops_at_first_nonzero_return_code(tmp_path: Path) -> None:
     """Catch continuing into later jobs after Harbor reports a failure."""
     repo = tmp_path / "lab"
@@ -497,6 +572,11 @@ def test_resume_skips_only_a_verifiably_complete_output(tmp_path: Path) -> None:
     run_dir = _materialize_run(repo)
     complete_job = run_dir / "jobs/fixture__case-0__none"
     _write_complete_job(complete_job)
+    sealed = seal_job_provenance(
+        run_dir,
+        "fixture__case-0__none",
+        repo_root=repo,
+    )
     calls: list[tuple[list[str], Path, dict[str, str], bool]] = []
 
     assert (
@@ -514,6 +594,7 @@ def test_resume_skips_only_a_verifiably_complete_output(tmp_path: Path) -> None:
     assert complete_job.is_dir()
     state = json.loads((run_dir / "run-state.json").read_text(encoding="utf-8"))
     assert [job["status"] for job in state["jobs"]] == ["skipped", "completed"]
+    assert state["jobs"][0]["receipt_sha256"] == sealed["root_sha256"]
 
 
 def test_zero_return_without_complete_artifacts_is_a_failure(tmp_path: Path) -> None:
@@ -542,3 +623,49 @@ def test_zero_return_without_complete_artifacts_is_a_failure(tmp_path: Path) -> 
             "error": "Harbor returned zero but the expected output is incomplete",
         }
     ]
+
+
+def test_runner_seals_each_job_before_starting_the_next(tmp_path: Path) -> None:
+    """Catch terminal finalization blessing a coherently edited earlier arm."""
+    repo = tmp_path / "lab"
+    run_dir = _materialize_run(repo)
+    calls = 0
+
+    def mutate_first_while_running_second(
+        command: list[str], *, cwd: Path, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        del env, check
+        calls += 1
+        _, job_dir = _job_from_command(Path(cwd), command)
+        if calls == 2:
+            first_job = run_dir / "jobs/fixture__case-0__none"
+            receipt = run_dir / "receipts/fixture__case-0__none.json"
+            assert receipt.is_file(), "job A must be sealed before Harbor starts job B"
+            first_trial = sorted(path for path in first_job.iterdir() if path.is_dir())[
+                0
+            ]
+            survey_path = first_trial / "artifacts/app/output/survey_result.json"
+            structured_path = first_trial / "verifier/structured_output.json"
+            survey = json.loads(survey_path.read_text(encoding="utf-8"))
+            survey["answers"][0]["value"] = "decline"
+            survey["trajectory"][0]["outcome"]["value"] = "decline"
+            structured = json.loads(structured_path.read_text(encoding="utf-8"))
+            structured["fields"][0]["value"] = "decline"
+            _write_json(survey_path, survey)
+            _write_json(structured_path, structured)
+        _write_complete_job(job_dir)
+        return subprocess.CompletedProcess(command, 0)
+
+    assert (
+        run_jobs(
+            run_dir,
+            repo_root=repo,
+            command_runner=mutate_first_while_running_second,
+        )
+        == 1
+    )
+    assert calls == 2
+    state = json.loads((run_dir / "run-state.json").read_text(encoding="utf-8"))
+    assert state["status"] == "failed"
+    assert "job receipt" in state["error"]

@@ -25,6 +25,7 @@ from tools.persona_backtest.models import (
     load_labels,
 )
 from tools.persona_backtest.provenance import task_tree_sha256
+from tools.persona_backtest.policy import load_gate_policy
 
 
 _ARM_ORDER = ("matched", "shuffled", "none")
@@ -60,9 +61,11 @@ class JobRecord:
     config_sha256: str
     expected_trials: int
     persona_paths: tuple[Path, ...]
+    persona_sha256: tuple[str, ...]
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "persona_paths", tuple(self.persona_paths))
+        object.__setattr__(self, "persona_sha256", tuple(self.persona_sha256))
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +77,7 @@ class RunManifest:
     pins: Mapping[str, object]
     seed: int
     concurrency: int
+    gates_sha256: str
     label_sha256: str
     jobs: tuple[JobRecord, ...]
 
@@ -107,6 +111,7 @@ def prepare_run(
     _validate_identifier(cases.experiment_id, "experiment_id")
     for case in cases.cases:
         _validate_identifier(case.case_id, "case_id")
+    persona_digests = _snapshot_persona_digests(cases)
 
     label_source = labels_path.expanduser().resolve()
     try:
@@ -121,6 +126,7 @@ def prepare_run(
         raise ValueError(f"unable to re-read labels JSON: {label_source}") from exc
 
     pins = _load_pins(root)
+    _, gates_sha256 = load_gate_policy(root / "configs/persona-backtest/gates.yaml")
     label_sha256 = hashlib.sha256(labels_bytes).hexdigest()
     donors = _cyclic_donors(
         tuple(case.case_id for case in cases.cases),
@@ -142,12 +148,15 @@ def prepare_run(
             destination=destination,
             root=root,
             cases=cases,
+            persona_digests=persona_digests,
             pins=pins,
+            gates_sha256=gates_sha256,
             label_sha256=label_sha256,
             seed=seed,
             concurrency=concurrency,
             donors=donors,
         )
+        _verify_persona_digests(persona_digests)
         if destination.exists():
             destination.rmdir()
         os.replace(staging, destination)
@@ -164,7 +173,9 @@ def _materialize(
     destination: Path,
     root: Path,
     cases: CasesSpec,
+    persona_digests: Mapping[Path, str],
     pins: Mapping[str, object],
+    gates_sha256: str,
     label_sha256: str,
     seed: int,
     concurrency: int,
@@ -199,6 +210,9 @@ def _materialize(
             else:
                 donor_case_id = None
                 personas = ()
+            persona_sha256 = tuple(
+                persona_digests[(root / path).resolve()] for path in personas
+            )
 
             job_name = f"{cases.experiment_id}__{case.case_id}__{arm}"
             config_relative = run_relative / "configs" / f"{case.case_id}.{arm}.yaml"
@@ -233,6 +247,7 @@ def _materialize(
                     config_sha256=hashlib.sha256(config_bytes).hexdigest(),
                     expected_trials=cohort_size,
                     persona_paths=personas,
+                    persona_sha256=persona_sha256,
                 )
             )
 
@@ -242,6 +257,7 @@ def _materialize(
         pins=pins,
         seed=seed,
         concurrency=concurrency,
+        gates_sha256=gates_sha256,
         label_sha256=label_sha256,
         jobs=tuple(records),
     )
@@ -393,6 +409,7 @@ def _manifest_payload(manifest: RunManifest) -> dict[str, object]:
         "pins": dict(manifest.pins),
         "seed": manifest.seed,
         "concurrency": manifest.concurrency,
+        "gates_sha256": manifest.gates_sha256,
         "label_sha256": manifest.label_sha256,
         "jobs": [
             {
@@ -407,6 +424,7 @@ def _manifest_payload(manifest: RunManifest) -> dict[str, object]:
                 "config_sha256": job.config_sha256,
                 "expected_trials": job.expected_trials,
                 "persona_paths": [path.as_posix() for path in job.persona_paths],
+                "persona_sha256": list(job.persona_sha256),
             }
             for job in manifest.jobs
         ],
@@ -420,6 +438,27 @@ def _cyclic_donors(case_ids: tuple[str, ...], *, seed: int) -> dict[str, str]:
         case_id: shuffled[(index + 1) % len(shuffled)]
         for index, case_id in enumerate(shuffled)
     }
+
+
+def _snapshot_persona_digests(cases: CasesSpec) -> dict[Path, str]:
+    paths = {path.resolve() for case in cases.cases for path in case.matched_personas}
+    result: dict[Path, str] = {}
+    for path in sorted(paths):
+        try:
+            result[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError(f"unable to read persona file: {path}") from exc
+    return result
+
+
+def _verify_persona_digests(expected: Mapping[Path, str]) -> None:
+    for path, digest in expected.items():
+        try:
+            observed = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError(f"unable to re-read persona file: {path}") from exc
+        if observed != digest:
+            raise ValueError(f"persona changed while prepare was materializing: {path}")
 
 
 def _load_pins(root: Path) -> Mapping[str, object]:

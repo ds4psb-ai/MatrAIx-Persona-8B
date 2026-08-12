@@ -14,6 +14,11 @@ from typing import Any
 
 import yaml
 
+from tools.persona_backtest.policy import (
+    EXPECTED_GATES,
+    load_gate_policy,
+    validate_gate_digest,
+)
 from tools.persona_backtest.metrics import (
     brier,
     entropy,
@@ -36,6 +41,7 @@ MANIFEST_FIELDS = {
     "pins",
     "seed",
     "concurrency",
+    "gates_sha256",
     "label_sha256",
     "jobs",
 }
@@ -119,9 +125,13 @@ def score_run(
     root = (repo_root or Path(__file__).resolve().parents[2]).expanduser().resolve()
     run = _resolve_inside(run_dir, root, "run_dir")
     destination = _resolve_report(report_path or run / "report.json", root)
-    thresholds = _load_thresholds(root)
     integrity_reasons: list[str] = []
     empirical_reasons: list[str] = []
+    try:
+        thresholds = _load_thresholds(root)
+    except ValueError as exc:
+        thresholds = dict(EXPECTED_GATES)
+        integrity_reasons.append(str(exc))
 
     manifest = _read_mapping(run / "manifest.json", "manifest", integrity_reasons)
     if manifest and set(manifest) != MANIFEST_FIELDS:
@@ -148,6 +158,13 @@ def score_run(
     expected_pins = _load_lock(root, integrity_reasons)
     if pins != expected_pins:
         integrity_reasons.append("manifest pins differ from persona-backtest lock")
+    try:
+        validate_gate_digest(
+            root / "configs/persona-backtest/gates.yaml",
+            manifest.get("gates_sha256") if manifest else None,
+        )
+    except ValueError as exc:
+        integrity_reasons.append(str(exc))
     provenance = validate_run_provenance(run, repo_root=root)
     integrity_reasons.extend(
         f"execution provenance: {error}" for error in provenance.errors
@@ -436,6 +453,7 @@ def _validate_job_records(
         "config_sha256",
         "expected_trials",
         "persona_paths",
+        "persona_sha256",
     }
     records: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -478,6 +496,35 @@ def _validate_job_records(
         else:
             if observed != raw.get("config_sha256"):
                 reasons.append(f"config_sha256 mismatch for {case_id}/{arm}")
+        persona_paths = raw.get("persona_paths")
+        persona_digests = raw.get("persona_sha256")
+        if (
+            not isinstance(persona_paths, list)
+            or not isinstance(persona_digests, list)
+            or len(persona_paths) != len(persona_digests)
+        ):
+            reasons.append(f"persona_sha256 alignment mismatch for {case_id}/{arm}")
+        else:
+            for persona_index, (persona_value, persona_digest) in enumerate(
+                zip(persona_paths, persona_digests, strict=True)
+            ):
+                try:
+                    persona_path = _manifest_path(persona_value, root, "persona_path")
+                    observed_persona = hashlib.sha256(
+                        persona_path.read_bytes()
+                    ).hexdigest()
+                except (OSError, ValueError):
+                    reasons.append(
+                        f"missing persona for {case_id}/{arm}/{persona_index}"
+                    )
+                    continue
+                if (
+                    not isinstance(persona_digest, str)
+                    or observed_persona != persona_digest
+                ):
+                    reasons.append(
+                        f"persona_sha256 mismatch for {case_id}/{arm}/{persona_index}"
+                    )
         records.append(dict(raw))
     case_ids = sorted({record["case_id"] for record in records})
     expected_keys = {(case_id, arm) for case_id in case_ids for arm in REQUIRED_ARMS}
@@ -933,24 +980,7 @@ def _load_thresholds(root: Path) -> dict[str, Any]:
             / "persona-backtest"
             / "gates.yaml"
         )
-    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError("gates.yaml must be an object")
-    required = {
-        "stage_a_min_cases",
-        "stage_a_max_cases",
-        "stage_b_min_cases",
-        "min_valid_response_rate",
-        "min_median_normalized_entropy",
-        "min_brier_improvement",
-        "max_matched_mean_brier",
-        "max_matched_mean_calibration_error",
-        "bootstrap_resamples",
-        "bootstrap_confidence",
-        "bootstrap_seed",
-    }
-    if set(payload) != required:
-        raise ValueError("gates.yaml fields differ from scoring contract")
+    payload, _ = load_gate_policy(path)
     return payload
 
 
