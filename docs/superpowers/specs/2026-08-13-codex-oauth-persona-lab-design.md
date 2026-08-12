@@ -259,7 +259,8 @@ It then creates three Harbor job configurations per case:
 The shuffled mapping is reproducible. The seed shuffles case order once, and
 each case receives the next case's entire cohort in a cyclic derangement. The
 manifest records only case identifiers, donor case identifiers, persona paths,
-configuration hashes, pins, expected trial counts, and the label commitment.
+configuration hashes, a `task_sha256` over the generated task tree, pins,
+expected trial counts, and the label commitment.
 
 No parser or verifier substitutes the first option, a neutral option, or any
 other answer when output is absent or malformed.
@@ -275,15 +276,21 @@ uv run --no-sync python -m tools.persona_backtest run \
 
 The runner:
 
-1. Validates the manifest and exact pins before launching anything.
+1. Validates the manifest, exact pins, configuration hashes, and each generated
+   task tree against its prepared `task_sha256` before launching anything.
 2. Starts each case/arm job with `uv run --no-sync harbor run -c <config> --yes`.
 3. Exports both Codex auth-selection variables and removes `OPENAI_API_KEY` from
    the child environment.
 4. Runs one Harbor job at a time; each job applies its configured trial
    concurrency. This avoids multiplying concurrency at both job and trial
    layers.
-5. Writes command start/end timestamps and return codes to `run-state.json`.
-6. Stops on the first failed job. `--resume` skips only jobs whose saved Harbor
+5. Verifies the completed trial agent/model/version/reasoning/persona mapping,
+   task checksum, exact verifier reward, structured verifier output, and nonempty
+   survey trajectory.
+6. Writes a path-bound SHA-256 `prediction-commitment.json` over the manifest,
+   task trees, job metadata, and trial artifacts, then binds the terminal
+   `run-state.json` to its root digest.
+7. Stops on the first failed job. `--resume` skips only jobs whose saved Harbor
    result and expected trial count are complete.
 
 The labels file path and label contents are never arguments, environment
@@ -301,8 +308,10 @@ uv run --no-sync python -m tools.persona_backtest score \
   --report persona-backtest-runs/historical-launches-v1/report.json
 ```
 
-The scorer joins trials to case and arm using the prepared job manifest and
-Harbor `config.json`, then reads
+Before opening labels, the scorer revalidates the task/config/trial provenance,
+the path-bound `prediction-commitment.json`, and the terminal run-state digest.
+Any error is an integrity FAIL and labels remain unread. The scorer then joins
+trials to case and arm using the prepared job manifest and Harbor `config.json`, then reads
 `artifacts/app/output/survey_result.json`. A response is valid only when there
 is exactly one `decision` answer and its value exactly matches a declared option
 identifier. Missing, duplicated, malformed, and unknown-option responses are
@@ -361,8 +370,9 @@ bootstrap_seed: 20260813
 
 The decision order is deterministic:
 
-1. **FAIL / exit 3** when the label commitment differs, any required arm is
-   absent, any job is incomplete, any case×arm valid-response rate is below
+1. **FAIL / exit 3** when execution provenance or its prediction commitment is
+   invalid, the label commitment differs, any required arm is absent, any job is
+   incomplete, any case×arm valid-response rate is below
    `0.95`, or matched personas are clearly worse than either control (the 95%
    upper bound of Brier or log-loss improvement is below zero).
 2. **PASS / exit 0** only at Stage B with at least 30 cases, all completeness
@@ -399,7 +409,8 @@ Tests are layered so a green claim names its consumer:
 4. **Metric tests:** use hand-calculated balanced, collapsed, perfect-prediction,
    and clearly-worse matrices; bootstrap tests are deterministic.
 5. **Scoring tests:** malformed decisions remain invalid, thresholds map to the
-   three statuses and exit codes, and report usage arrays match status cause.
+   three statuses and exit codes, report usage arrays match status cause, and
+   task/agent/reward/arm-artifact tampering fails before labels are opened.
 6. **Upstream tests:** run the targeted existing persona and Codex adapter tests.
 7. **Real consumer smoke:** run one Docker `persona-codex` trial using the host's
    current OAuth session, `gpt-5.6-sol`, `ultra`, and Codex `0.145.0`.
@@ -415,7 +426,8 @@ Implementation is complete when all of the following are freshly observed:
   runtime-visible artifact.
 - `run` consumes the manifest and creates the expected number of Harbor trials.
 - `score` emits deterministic metrics and maps PASS/HOLD/FAIL to `0/2/3`.
-- A collapse fixture reports effective sample size near one and cannot PASS.
+- A collapse fixture reports effective choice count exactly one and cannot PASS;
+  it makes no individual independence or effective-sample-size claim.
 - A fixture where matched is genuinely better than both controls PASSes; a
   complete but inconclusive fixture HOLDs; an incomplete or clearly worse run
   FAILs.

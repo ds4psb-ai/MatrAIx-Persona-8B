@@ -7,6 +7,13 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tools.persona_backtest import scoring as scoring_module
+from tools.persona_backtest.provenance import (
+    ProvenanceReport,
+    task_tree_sha256,
+    validate_run_provenance as real_validate_run_provenance,
+    write_prediction_commitment,
+)
 from tools.persona_backtest.scoring import parse_decision, score_run
 
 
@@ -27,28 +34,190 @@ PINS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _stub_execution_provenance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep statistical unit fixtures small; one test restores the real validator."""
+
+    def trusted(run_dir: Path, *, repo_root: Path | None = None) -> ProvenanceReport:
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        jobs = manifest.get("jobs", [])
+        trials = sum(job.get("expected_trials", 0) for job in jobs)
+        return ProvenanceReport(
+            ok=True,
+            errors=(),
+            required_jobs=len(jobs),
+            verified_jobs=len(jobs),
+            required_trials=trials,
+            verified_trials=trials,
+            commitment_sha256="f" * 64,
+        )
+
+    monkeypatch.setattr(scoring_module, "validate_run_provenance", trusted)
+
+
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
 
 
 def _write_trial(
-    trial_dir: Path, answers: object, *, task_path: str | None = None
+    trial_dir: Path,
+    answers: object,
+    *,
+    task_path: str | None = None,
+    agent: dict[str, object] | None = None,
+    job_id: str | None = None,
+    task_checksum: str | None = None,
 ) -> None:
-    config: dict[str, object] = {"trial_name": trial_dir.name}
-    if task_path is not None:
-        config["task"] = {"path": task_path}
-    _write_json(trial_dir / "config.json", config)
+    config_path = trial_dir / "config.json"
+    result_path = trial_dir / "result.json"
+    if agent is not None:
+        assert task_path is not None
+        assert job_id is not None
+        assert task_checksum is not None
+        config: dict[str, object] = {
+            "task": {"path": task_path},
+            "trial_name": trial_dir.name,
+            "trials_dir": str(trial_dir.parent),
+            "agent": agent,
+            "environment": {"type": "docker", "delete": False},
+            "verifier": {"disable": False},
+            "job_id": job_id,
+        }
+        _write_json(config_path, config)
+        _write_json(
+            result_path,
+            {
+                "task_name": f"application/{trial_dir.parent.name}",
+                "trial_name": trial_dir.name,
+                "task_id": {"path": task_path},
+                "task_checksum": task_checksum,
+                "config": config,
+                "agent_info": {
+                    "name": agent["name"],
+                    "version": PINS["codex_cli"],
+                    "model_info": {"name": "gpt-5.6-sol", "provider": "openai"},
+                },
+                "verifier_result": {"rewards": {"reward": 1.0}},
+                "finished_at": "2026-08-13T00:01:00Z",
+                "exception_info": None,
+            },
+        )
+        kwargs = agent["kwargs"]
+        assert isinstance(kwargs, dict)
+        persona_path = kwargs.get("persona_path")
+        if isinstance(persona_path, str):
+            _write_json(
+                trial_dir / "persona_meta.json",
+                {
+                    "persona_path": str(
+                        (trial_dir.parents[4] / persona_path).resolve()
+                    ),
+                    "agent": "persona-codex",
+                },
+            )
+    elif not config_path.exists():
+        config = {"trial_name": trial_dir.name}
+        if task_path is not None:
+            config["task"] = {"path": task_path}
+        _write_json(config_path, config)
+        _write_json(
+            result_path,
+            {
+                "finished_at": "2026-08-13T00:01:00Z",
+                "exception_info": None,
+            },
+        )
+
+    trajectory_value = None
+    if isinstance(answers, list):
+        decision_values = [
+            answer.get("value")
+            for answer in answers
+            if isinstance(answer, dict) and answer.get("questionId") == "decision"
+        ]
+        if len(decision_values) == 1:
+            trajectory_value = decision_values[0]
     _write_json(
-        trial_dir / "result.json",
+        trial_dir / "artifacts/app/output/survey_result.json",
         {
-            "finished_at": "2026-08-13T00:01:00Z",
-            "exception_info": None,
+            "schemaVersion": "1.0",
+            "answers": answers,
+            "trajectory": [
+                {
+                    "actor": "user",
+                    "action": "answer_question",
+                    "outcome": {
+                        "questionId": "decision",
+                        "value": trajectory_value,
+                    },
+                }
+            ],
         },
     )
     _write_json(
-        trial_dir / "artifacts/app/output/survey_result.json",
-        {"schemaVersion": "1.0", "answers": answers},
+        trial_dir / "verifier/structured_output.json",
+        {
+            "schemaVersion": "1.0",
+            "artifactType": "matraix.trial_evaluation",
+            "taskType": "survey",
+            "presenceCheck": {
+                "passed": True,
+                "requiredArtifacts": ["survey_result.json"],
+                "missingArtifacts": [],
+            },
+            "sourceArtifacts": {"surveyResult": "/app/output/survey_result.json"},
+            "contexts": [{"key": "question.decision"}],
+            "fields": [
+                {"key": "question.decision.response", "value": trajectory_value}
+            ],
+        },
+    )
+    (trial_dir / "verifier/reward.txt").parent.mkdir(parents=True, exist_ok=True)
+    (trial_dir / "verifier/reward.txt").write_text("1\n", encoding="utf-8")
+
+
+def _agent(persona_path: str | None) -> dict[str, object]:
+    kwargs: dict[str, object] = {
+        "version": PINS["codex_cli"],
+        "reasoning_effort": PINS["reasoning_effort"],
+    }
+    if persona_path is not None:
+        kwargs["persona_path"] = persona_path
+    return {
+        "name": "persona-codex" if persona_path is not None else "codex",
+        "model_name": PINS["model"],
+        "kwargs": kwargs,
+    }
+
+
+def _finalize_fixture(root: Path, run_dir: Path) -> None:
+    commitment = write_prediction_commitment(run_dir, repo_root=root)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    _write_json(
+        run_dir / "run-state.json",
+        {
+            "schema_version": "1.0",
+            "experiment_id": manifest["experiment_id"],
+            "resume": False,
+            "status": "completed",
+            "started_at": "2026-08-13T00:00:00Z",
+            "updated_at": "2026-08-13T00:01:00Z",
+            "finished_at": "2026-08-13T00:01:00Z",
+            "prediction_commitment_sha256": commitment["root_sha256"],
+            "jobs": [
+                {
+                    "case_id": job["case_id"],
+                    "arm": job["arm"],
+                    "job_name": job["job_name"],
+                    "status": "completed",
+                    "started_at": "2026-08-13T00:00:00Z",
+                    "finished_at": "2026-08-13T00:01:00Z",
+                    "return_code": 0,
+                }
+                for job in manifest["jobs"]
+            ],
+        },
     )
 
 
@@ -73,6 +242,7 @@ def _materialize_scoring_fixture(
     mode: str,
     case_count: int = 8,
     trials: int = 10,
+    full_provenance: bool = False,
 ) -> tuple[Path, Path, Path]:
     run_dir = root / "runs" / mode
     labels_path = root / "sealed" / f"{mode}.json"
@@ -111,27 +281,96 @@ def _materialize_scoring_fixture(
         questionnaire_path = task_path / "input" / "questionnaire.yaml"
         questionnaire_path.parent.mkdir(parents=True, exist_ok=True)
         questionnaire_path.write_text(yaml.safe_dump(questionnaire), encoding="utf-8")
+        (task_path / "input/context.md").write_text(
+            f"sealed context for {case_id}\n", encoding="utf-8"
+        )
+        (task_path / "instruction.md").write_text("Choose one.\n", encoding="utf-8")
+        task_digest = task_tree_sha256(task_path)
 
         for arm in ARMS:
             job_name = f"backtest-{case_id}-{arm}"
             jobs_dir = run_dir / "jobs"
             job_dir = jobs_dir / job_name
+            relative_jobs_dir = jobs_dir.relative_to(root).as_posix()
+            relative_task_path = task_path.relative_to(root).as_posix()
+            persona_paths: list[str] = []
+            if full_provenance and arm != "none":
+                for trial_index in range(trials):
+                    persona_path = (
+                        Path("personas")
+                        / mode
+                        / case_id
+                        / arm
+                        / f"persona-{trial_index:04d}.yaml"
+                    )
+                    absolute_persona = root / persona_path
+                    absolute_persona.parent.mkdir(parents=True, exist_ok=True)
+                    absolute_persona.write_text(
+                        f"schema_version: v2\npersona_id: {case_id}-{arm}-{trial_index}\n",
+                        encoding="utf-8",
+                    )
+                    persona_paths.append(persona_path.as_posix())
+            agents = (
+                [_agent(persona_path) for persona_path in persona_paths]
+                if persona_paths
+                else [_agent(None)]
+            )
             config_path = run_dir / "configs" / f"{case_id}.{arm}.yaml"
             config_path.parent.mkdir(parents=True, exist_ok=True)
+            config = (
+                {
+                    "job_name": job_name,
+                    "jobs_dir": relative_jobs_dir,
+                    "n_attempts": trials if arm == "none" else 1,
+                    "environment": {"type": "docker", "delete": False},
+                    "agents": agents,
+                    "tasks": [{"path": relative_task_path}],
+                }
+                if full_provenance
+                else {
+                    "job_name": job_name,
+                    "jobs_dir": relative_jobs_dir,
+                    "tasks": [{"path": relative_task_path}],
+                }
+            )
             config_path.write_text(
-                yaml.safe_dump({"job_name": job_name, "jobs_dir": str(jobs_dir)}),
-                encoding="utf-8",
+                yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
             )
             choices = _responses(mode, case_index, arm, trials)
+            job_id = f"job-{case_id}-{arm}"
+            lock_trials: list[dict[str, object]] = []
             for trial_index, choice in enumerate(choices):
+                agent = (
+                    agents[trial_index]
+                    if full_provenance and arm != "none"
+                    else agents[0]
+                )
+                task_checksum = hashlib.sha256(
+                    f"{case_id}:{arm}:{trial_index}".encode()
+                ).hexdigest()
                 _write_trial(
                     job_dir / f"trial-{trial_index:04d}",
                     [{"questionId": "decision", "value": choice}],
-                    task_path=str(task_path.relative_to(root)),
+                    task_path=relative_task_path,
+                    agent=agent if full_provenance else None,
+                    job_id=job_id if full_provenance else None,
+                    task_checksum=task_checksum if full_provenance else None,
+                )
+                lock_trials.append(
+                    {
+                        "task": {
+                            "path": relative_task_path,
+                            "digest": f"sha256:{task_checksum}",
+                        },
+                        "agent": agent,
+                        "environment": {"type": "docker", "delete": False},
+                        "verifier": {"disable": False},
+                    }
                 )
             _write_json(
                 job_dir / "result.json",
                 {
+                    "id": job_id,
                     "started_at": "2026-08-13T00:00:00Z",
                     "finished_at": "2026-08-13T00:01:00Z",
                     "n_total_trials": trials,
@@ -144,28 +383,35 @@ def _materialize_scoring_fixture(
                     },
                 },
             )
-            _write_json(
-                job_dir / "config.json",
-                {
-                    "job_name": job_name,
-                    "jobs_dir": str(jobs_dir.relative_to(root)),
-                    "tasks": [{"path": str(task_path.relative_to(root))}],
-                },
-            )
+            _write_json(job_dir / "config.json", config)
+            if full_provenance:
+                _write_json(
+                    job_dir / "lock.json",
+                    {"schema_version": 1, "trials": lock_trials},
+                )
             jobs.append(
                 {
                     "case_id": case_id,
                     "arm": arm,
-                    "donor_case_id": case_id if arm == "matched" else None,
+                    "donor_case_id": (
+                        case_id
+                        if arm == "matched"
+                        else (
+                            f"case-{(case_index + 1) % case_count:02d}"
+                            if arm == "shuffled"
+                            else None
+                        )
+                    ),
                     "job_name": job_name,
-                    "jobs_dir": str(jobs_dir.relative_to(root)),
-                    "task_path": str(task_path.relative_to(root)),
+                    "jobs_dir": relative_jobs_dir,
+                    "task_path": relative_task_path,
+                    "task_sha256": task_digest,
                     "config_path": str(config_path.relative_to(root)),
                     "config_sha256": hashlib.sha256(
                         config_path.read_bytes()
                     ).hexdigest(),
                     "expected_trials": trials,
-                    "persona_paths": [],
+                    "persona_paths": persona_paths,
                 }
             )
 
@@ -187,6 +433,8 @@ def _materialize_scoring_fixture(
             "jobs": jobs,
         },
     )
+    if full_provenance:
+        _finalize_fixture(root, run_dir)
     return run_dir, labels_path, report_path
 
 
@@ -295,7 +543,7 @@ def test_incomplete_job_is_integrity_fail_and_report_is_still_written(
     assert report.status == "FAIL"
     assert report.exit_code == 3
     assert persisted["integrity"]["ok"] is False
-    assert any("incomplete" in reason for reason in persisted["reasons"])
+    assert any("incomplete required job" in reason for reason in report.reasons)
     assert persisted["allowed_use"] == []
     assert persisted["blocked_use"] == [
         "style_variation",
@@ -569,7 +817,111 @@ def test_config_digest_drift_is_integrity_fail(tmp_path: Path) -> None:
     report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
 
     assert report.status == "FAIL"
-    assert any("config_sha256" in reason for reason in report.reasons)
+    assert any("config_sha256 mismatch" in reason for reason in report.reasons)
+
+
+def test_task_contract_is_validated_before_labels_are_opened(tmp_path: Path) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="task-before-labels", case_count=1
+    )
+    manifest_path = run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    task_dir = tmp_path / manifest["jobs"][0]["task_path"]
+    questionnaire = task_dir / "input/questionnaire.yaml"
+    questionnaire.write_text("questions: []\n", encoding="utf-8")
+    changed_digest = task_tree_sha256(task_dir)
+    for job in manifest["jobs"]:
+        job["task_sha256"] = changed_digest
+    _write_json(manifest_path, manifest)
+    labels_path.unlink()
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    persisted = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert report.status == "FAIL"
+    assert any("invalid questionnaire" in reason for reason in report.reasons)
+    assert not any("labels" in reason for reason in report.reasons)
+    assert persisted["integrity"]["label_sha256_match"] is None
+    assert persisted["integrity"]["observed_label_sha256"] is None
+
+
+def test_score_rejects_tampered_prediction_provenance_before_opening_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        scoring_module, "validate_run_provenance", real_validate_run_provenance
+    )
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path,
+        mode="provenance-integration",
+        case_count=30,
+        trials=5,
+        full_provenance=True,
+    )
+    assert score_run(run_dir, labels_path, report_path, repo_root=tmp_path).status == (
+        "PASS"
+    )
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    matched = next(
+        job
+        for job in manifest["jobs"]
+        if job["case_id"] == "case-00" and job["arm"] == "matched"
+    )
+    matched_trials = sorted(
+        path
+        for path in (tmp_path / matched["jobs_dir"] / matched["job_name"]).iterdir()
+        if path.is_dir()
+    )
+    shuffled = next(
+        job
+        for job in manifest["jobs"]
+        if job["case_id"] == "case-00" and job["arm"] == "shuffled"
+    )
+    shuffled_trials = sorted(
+        path
+        for path in (tmp_path / shuffled["jobs_dir"] / shuffled["job_name"]).iterdir()
+        if path.is_dir()
+    )
+    labels_path.unlink()
+
+    def assert_rejected_and_restore(mutations: dict[Path, bytes]) -> None:
+        report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+        persisted = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report.status == "FAIL"
+        assert report.claim_allowed is False
+        assert persisted["integrity"]["execution_provenance"]["ok"] is False
+        assert persisted["integrity"]["label_sha256_match"] is None
+        assert persisted["integrity"]["observed_label_sha256"] is None
+        assert any("execution provenance" in reason for reason in report.reasons)
+        assert not any("labels" in reason for reason in report.reasons)
+        for path, original in mutations.items():
+            path.write_bytes(original)
+
+    result_path = matched_trials[0] / "result.json"
+    original = result_path.read_bytes()
+    result = json.loads(original)
+    result["agent_info"]["version"] = "0.144.0"
+    _write_json(result_path, result)
+    assert_rejected_and_restore({result_path: original})
+
+    reward_path = matched_trials[0] / "verifier/reward.txt"
+    original = reward_path.read_bytes()
+    reward_path.write_text("0\n", encoding="utf-8")
+    assert_rejected_and_restore({reward_path: original})
+
+    task_file = tmp_path / matched["task_path"] / "instruction.md"
+    original = task_file.read_bytes()
+    task_file.write_bytes(original + b"edited after execution\n")
+    assert_rejected_and_restore({task_file: original})
+
+    first = matched_trials[0] / "artifacts/app/output/survey_result.json"
+    second = shuffled_trials[-1] / "artifacts/app/output/survey_result.json"
+    first_bytes = first.read_bytes()
+    second_bytes = second.read_bytes()
+    assert first_bytes != second_bytes
+    first.write_bytes(second_bytes)
+    second.write_bytes(first_bytes)
+    assert_rejected_and_restore({first: first_bytes, second: second_bytes})
 
 
 def test_manifest_pin_drift_is_integrity_fail(tmp_path: Path) -> None:

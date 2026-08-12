@@ -21,6 +21,11 @@ from tools.persona_backtest.metrics import (
     log_loss,
     paired_bootstrap,
 )
+from tools.persona_backtest.provenance import (
+    ProvenanceReport,
+    task_tree_sha256,
+    validate_run_provenance,
+)
 
 
 SCHEMA_VERSION = "1.0"
@@ -143,8 +148,57 @@ def score_run(
     expected_pins = _load_lock(root, integrity_reasons)
     if pins != expected_pins:
         integrity_reasons.append("manifest pins differ from persona-backtest lock")
-    label_bytes = _read_bytes(labels_path, "labels", integrity_reasons)
+    provenance = validate_run_provenance(run, repo_root=root)
+    integrity_reasons.extend(
+        f"execution provenance: {error}" for error in provenance.errors
+    )
     expected_digest = _text(manifest.get("label_sha256")) if manifest else None
+    if integrity_reasons:
+        return _finish(
+            destination,
+            status="FAIL",
+            reasons=integrity_reasons,
+            integrity_failure=True,
+            **_empty_payload(
+                manifest=manifest,
+                experiment_id=experiment_id,
+                pins=pins,
+                thresholds=thresholds,
+                label_digest_match=None,
+                expected_digest=expected_digest,
+                observed_digest=None,
+                provenance=provenance,
+            ),
+        )
+
+    jobs = manifest.get("jobs")
+    if not isinstance(jobs, list):
+        integrity_reasons.append("manifest jobs must be a list")
+    job_records = (
+        _validate_job_records(jobs, root, integrity_reasons)
+        if isinstance(jobs, list)
+        else []
+    )
+    case_options = _load_case_options(job_records, root, integrity_reasons)
+    if integrity_reasons:
+        return _finish(
+            destination,
+            status="FAIL",
+            reasons=integrity_reasons,
+            integrity_failure=True,
+            **_empty_payload(
+                manifest=manifest,
+                experiment_id=experiment_id,
+                pins=pins,
+                thresholds=thresholds,
+                label_digest_match=None,
+                expected_digest=expected_digest,
+                observed_digest=None,
+                provenance=provenance,
+            ),
+        )
+
+    label_bytes = _read_bytes(labels_path, "labels", integrity_reasons)
     observed_digest = (
         hashlib.sha256(label_bytes).hexdigest() if label_bytes is not None else None
     )
@@ -162,6 +216,7 @@ def score_run(
         label_digest_match=label_digest_match,
         expected_digest=expected_digest,
         observed_digest=observed_digest,
+        provenance=provenance,
     )
     if integrity_reasons:
         return _finish(
@@ -172,19 +227,6 @@ def score_run(
             **empty_payload,
         )
 
-    jobs = manifest.get("jobs")
-    if not isinstance(jobs, list):
-        integrity_reasons.append("manifest jobs must be a list")
-        return _finish(
-            destination,
-            status="FAIL",
-            reasons=integrity_reasons,
-            integrity_failure=True,
-            **empty_payload,
-        )
-
-    job_records = _validate_job_records(jobs, root, integrity_reasons)
-    case_options = _load_case_options(job_records, root, integrity_reasons)
     labels = _load_labels(
         label_bytes or b"", experiment_id, case_options, integrity_reasons
     )
@@ -229,6 +271,7 @@ def score_run(
             "observed_label_sha256": observed_digest,
             "required_jobs": len(job_records),
             "complete_jobs": complete_jobs,
+            "execution_provenance": _provenance_payload(provenance),
         }
         return _finish(
             destination,
@@ -329,6 +372,7 @@ def score_run(
             "observed_label_sha256": observed_digest,
             "required_jobs": len(job_records),
             "complete_jobs": complete_jobs,
+            "execution_provenance": _provenance_payload(provenance),
         },
     )
 
@@ -339,9 +383,10 @@ def _empty_payload(
     experiment_id: str | None,
     pins: Mapping[str, Any],
     thresholds: Mapping[str, Any],
-    label_digest_match: bool,
+    label_digest_match: bool | None,
     expected_digest: str | None,
     observed_digest: str | None,
+    provenance: ProvenanceReport,
 ) -> dict[str, Any]:
     jobs = manifest.get("jobs", []) if isinstance(manifest, Mapping) else []
     required_jobs = len(jobs) if isinstance(jobs, list) else 0
@@ -360,7 +405,19 @@ def _empty_payload(
             "observed_label_sha256": observed_digest,
             "required_jobs": required_jobs,
             "complete_jobs": 0,
+            "execution_provenance": _provenance_payload(provenance),
         },
+    }
+
+
+def _provenance_payload(report: ProvenanceReport) -> dict[str, Any]:
+    return {
+        "ok": report.ok,
+        "required_jobs": report.required_jobs,
+        "verified_jobs": report.verified_jobs,
+        "required_trials": report.required_trials,
+        "verified_trials": report.verified_trials,
+        "commitment_sha256": report.commitment_sha256,
     }
 
 
@@ -374,6 +431,7 @@ def _validate_job_records(
         "job_name",
         "jobs_dir",
         "task_path",
+        "task_sha256",
         "config_path",
         "config_sha256",
         "expected_trials",
@@ -404,6 +462,14 @@ def _validate_job_records(
                 _manifest_path(raw[path_key], root, path_key)
             except ValueError as exc:
                 reasons.append(str(exc))
+        try:
+            task_path = _manifest_path(raw["task_path"], root, "task_path")
+            observed_task_digest = task_tree_sha256(task_path)
+        except (OSError, ValueError):
+            reasons.append(f"missing task tree for {case_id}/{arm}")
+        else:
+            if observed_task_digest != raw.get("task_sha256"):
+                reasons.append(f"task_sha256 mismatch for {case_id}/{arm}")
         try:
             config_path = _manifest_path(raw["config_path"], root, "config_path")
             observed = hashlib.sha256(config_path.read_bytes()).hexdigest()
