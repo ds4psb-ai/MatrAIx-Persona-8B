@@ -384,6 +384,25 @@ def test_two_hundred_identical_answers_have_ess_one_and_cannot_pass(
     assert persisted["arms"]["matched"]["median_effective_sample_ratio"] == (
         pytest.approx(1 / 200)
     )
+    assert persisted["cases"][0]["historical_distribution"] == {
+        "adopt": 0.8,
+        "decline": 0.2,
+    }
+
+
+def test_balanced_within_case_answers_keep_full_effective_sample(
+    tmp_path: Path,
+) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="inconclusive", case_count=1, trials=200
+    )
+
+    score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    matched_case = json.loads(report_path.read_text())["cases"][0]["arms"]["matched"]
+
+    assert matched_case["icc"] <= 0.0
+    assert matched_case["effective_sample_size"] == 200.0
+    assert matched_case["effective_sample_ratio"] == 1.0
 
 
 def test_config_digest_drift_is_integrity_fail(tmp_path: Path) -> None:

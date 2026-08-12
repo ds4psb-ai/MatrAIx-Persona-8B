@@ -77,10 +77,12 @@ class Task:
         if self.has_steps:
             self.instruction = ""
         else:
-            self.instruction = self._append_extra_instructions(
-                self._prepend_context(
-                    strip_canary(self.paths.instruction_path.read_text()),
-                ),
+            self.instruction = self._append_survey_runtime_contract(
+                self._append_extra_instructions(
+                    self._prepend_context(
+                        strip_canary(self.paths.instruction_path.read_text()),
+                    ),
+                )
             )
 
     @property
@@ -203,12 +205,77 @@ class Task:
         context = context_path.read_text().strip()
         if not context:
             return instruction
-        return (
-            f"<context>\n{context}\n</context>\n\n{instruction}"
-        )
+        return f"<context>\n{context}\n</context>\n\n{instruction}"
 
     def _append_extra_instructions(self, instruction: str) -> str:
         return "\n\n".join([instruction, *self._extra_instructions])
+
+    def _append_survey_runtime_contract(self, instruction: str) -> str:
+        """Give CLI agents the survey form and the artifact they must produce."""
+        if self.config.metadata.get("type") != "survey":
+            return instruction
+
+        questionnaire_path = self._task_dir / "input" / "questionnaire.yaml"
+        if not questionnaire_path.is_file():
+            return instruction
+        questionnaire = questionnaire_path.read_text(encoding="utf-8").strip()
+        if not questionnaire:
+            return instruction
+
+        contract = """<questionnaire source="input/questionnaire.yaml">
+```yaml
+{questionnaire}
+```
+</questionnaire>
+
+<submission_contract>
+Complete the survey by creating `/app/output/survey_result.json` yourself.
+Run `mkdir -p /app/output`, then write one valid JSON object with this shape:
+
+```json
+{{
+  "answers": [
+    {{"questionId": "<exact question id>", "value": "<answer>"}}
+  ],
+  "trajectory": [
+    {{
+      "timestamp": "<ISO-8601 timestamp>",
+      "actor": "assistant",
+      "action": "ask_question",
+      "context": {{
+        "questionId": "<exact question id>",
+        "questionType": "<questionnaire type>"
+      }},
+      "outcome": {{"prompt": "<question prompt>"}}
+    }},
+    {{
+      "timestamp": "<ISO-8601 timestamp>",
+      "actor": "user",
+      "action": "answer_question",
+      "context": {{
+        "questionId": "<exact question id>",
+        "questionType": "<questionnaire type>"
+      }},
+      "outcome": {{
+        "questionId": "<exact question id>",
+        "value": "<answer>"
+      }}
+    }}
+  ]
+}}
+```
+
+- `answers` and `trajectory` must both be non-empty arrays.
+- Answer every required question exactly once, using its exact `id` as
+  `questionId` and an exact option `id` for choice questions.
+- Use an integer inside the declared range for a likert question.
+- Add `rationale` and `confidence` to an answer only when that question asks
+  for them.
+- Include an `ask_question` and `answer_question` trajectory event for each
+  answer. Every trajectory event must contain `timestamp`, `actor`, `action`,
+  `context`, and `outcome`; both `context` and `outcome` must be JSON objects.
+</submission_contract>""".format(questionnaire=questionnaire)
+        return "\n\n".join([instruction, contract])
 
     @property
     def has_steps(self) -> bool:
@@ -216,8 +283,10 @@ class Task:
 
     def step_instruction(self, step_name: str) -> str:
         path = self.paths.step_instruction_path(step_name)
-        return self._append_extra_instructions(
-            self._prepend_context(strip_canary(path.read_text())),
+        return self._append_survey_runtime_contract(
+            self._append_extra_instructions(
+                self._prepend_context(strip_canary(path.read_text())),
+            )
         )
 
     @property
