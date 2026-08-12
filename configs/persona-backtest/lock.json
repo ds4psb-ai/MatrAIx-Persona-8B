@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "upstream_base_sha": "3202a0bf6134776735c4ab4d50de79be8c6a5e8b",
+  "persona_1m_repo": "MatrAIx2026/MatrAIx_Persona_1M",
+  "persona_1m_revision": "74f1edf9c9d024e6d3e412c3fda0efccfb2029c7",
+  "persona_1m_expected_rows": 999847,
+  "persona_1m_expected_data_bytes": 4167729762,
+  "persona_1m_expected_index_bytes": 2636185600,
+  "python": "3.12",
+  "codex_cli": "0.145.0",
+  "model": "openai/gpt-5.6-sol",
+  "reasoning_effort": "ultra"
+}

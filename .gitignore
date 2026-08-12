@@ -303,3 +303,8 @@ environment/runtime/harbor/viewer/static/assets/*.map
 **/.playground_sidecar/
 site/
 .cache/
+
+# Standalone Persona backtest local state
+/graphify-out/
+/persona-backtest-runs/
+/sealed-labels/
