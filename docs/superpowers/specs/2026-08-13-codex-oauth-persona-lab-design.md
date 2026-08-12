@@ -1,8 +1,8 @@
 # Codex OAuth Persona Lab Design
 
-**Status:** Approved for implementation  
-**Date:** 2026-08-13  
-**Repository:** `/Users/ted/matraix-lab`  
+**Status:** Approved for implementation
+**Date:** 2026-08-13
+**Repository:** `/Users/ted/matraix-lab`
 **Upstream base:** `MatrAIx-ai/MatrAIx-Persona-8B@3202a0bf6134776735c4ab4d50de79be8c6a5e8b`
 
 ## 1. Purpose

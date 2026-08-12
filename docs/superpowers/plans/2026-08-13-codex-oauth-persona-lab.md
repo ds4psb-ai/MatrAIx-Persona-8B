@@ -111,8 +111,8 @@ Add `/persona-backtest-runs/` and `/sealed-labels/` to `.gitignore`.
 - [ ] **Step 4: Run contract and shell syntax tests**
 
 Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_setup_contract.py -q`
-Expected: `1 passed`.  
-Run: `bash -n scripts/setup_persona_lab.sh`  
+Expected: `1 passed`.
+Run: `bash -n scripts/setup_persona_lab.sh`
 Expected: exit `0`.
 
 - [ ] **Step 5: Commit the green setup contract**
@@ -342,7 +342,7 @@ no label path or count in the manifest.
 - [ ] **Step 5: Run preparation tests and an inspectable fixture prepare**
 
 Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_prepare.py -q`
-Expected: all tests pass.  
+Expected: all tests pass.
 Run:
 
 ```bash
@@ -435,13 +435,13 @@ directory, launches Harbor, then runs a Python assertion over the single
 - [ ] **Step 5: Run unit tests and shell syntax**
 
 Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_runner.py -q`
-Expected: all tests pass.  
-Run: `bash -n scripts/smoke_codex_oauth.sh`  
+Expected: all tests pass.
+Run: `bash -n scripts/smoke_codex_oauth.sh`
 Expected: exit `0`.
 
 - [ ] **Step 6: Run the real OAuth smoke**
 
-Run: `bash scripts/smoke_codex_oauth.sh`  
+Run: `bash scripts/smoke_codex_oauth.sh`
 Expected: one completed Docker trial using model `gpt-5.6-sol`, reasoning
 `ultra`, Codex `0.145.0`, and a valid survey result.
 
@@ -590,7 +590,7 @@ against both controls for both losses.
 - [ ] **Step 5: Run scoring and combined unit tests**
 
 Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_scoring.py -q`
-Expected: all tests pass.  
+Expected: all tests pass.
 Run: `uv run --no-sync python -m pytest tests/persona_backtest -q`
 Expected: all tests pass and zero are skipped.
 
@@ -680,7 +680,7 @@ section.
 - [ ] **Step 5: Run documentation, unit, upstream adapter, and syntax gates**
 
 Run: `uv run --no-sync python -m pytest tests/persona_backtest -q`
-Expected: all tests pass and zero are skipped.  
+Expected: all tests pass and zero are skipped.
 Run:
 
 ```bash
@@ -688,7 +688,7 @@ uv run --no-sync python -m pytest tests/environment/test_persona_agents.py \
   tests/environment/test_job_recipes.py -q
 ```
 
-Expected: all selected upstream tests pass.  
+Expected: all selected upstream tests pass.
 Run:
 
 ```bash
@@ -702,8 +702,8 @@ Expected: every command exits `0`.
 
 - [ ] **Step 6: Re-run the real consumer and inspect generated evidence**
 
-Run: `bash scripts/smoke_codex_oauth.sh`  
-Expected: a fresh valid OAuth-backed `persona-codex` Docker trial.  
+Run: `bash scripts/smoke_codex_oauth.sh`
+Expected: a fresh valid OAuth-backed `persona-codex` Docker trial.
 Run:
 
 ```bash
