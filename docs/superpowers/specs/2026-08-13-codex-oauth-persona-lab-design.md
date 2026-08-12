@@ -32,7 +32,7 @@ The following decisions are not configurable in the first implementation:
 | Model | Harbor model name `openai/gpt-5.6-sol`, passed by the upstream adapter to Codex as `gpt-5.6-sol` |
 | Reasoning | `reasoning_effort: ultra` |
 | Codex CLI | `0.145.0` inside every trial container |
-| Persona dataset | `MatrAIx2026/MatrAIx_Persona_1M_Public_Release@74f1edf9c9d024e6d3e412c3fda0efccfb2029c7` |
+| Persona dataset | `MatrAIx2026/MatrAIx_Persona_1M@74f1edf9c9d024e6d3e412c3fda0efccfb2029c7` |
 | Python | 3.12 through `uv` |
 | Packages | Editable root package plus `packages/playground`, `packages/harbor-langsmith`, and `packages/rewardkit` |
 
@@ -103,6 +103,7 @@ tests/persona_backtest/
 ├── fixtures/                  # Tiny deterministic unlabeled/label/persona data
 ├── test_cli.py
 ├── test_metrics.py
+├── test_operator_contract.py
 ├── test_prepare.py
 ├── test_runner.py
 ├── test_scoring.py
@@ -138,7 +139,7 @@ The smoke script runs in a subshell that removes `OPENAI_API_KEY`, exports
 ```yaml
 environment:
   type: docker
-  delete: true
+  delete: false
 agents:
   - name: persona-codex
     model_name: openai/gpt-5.6-sol
@@ -147,7 +148,7 @@ agents:
       reasoning_effort: ultra
       persona_path: persona/datasets/matraix-persona-dev-sample/persona_0042.yaml
 tasks:
-  - path: application/tasks/example-survey_product-feedback
+  - path: application/tasks/survey_price-sensitivity-hasbro-gaming-candy-land
 ```
 
 A smoke is green only when Harbor completes a real trial, the survey artifact is
@@ -228,7 +229,7 @@ job configurations, or the manifest.
 The interface is:
 
 ```bash
-uv run python -m tools.persona_backtest prepare \
+uv run --no-sync python -m tools.persona_backtest prepare \
   --cases examples/persona-backtest/cases.yaml \
   --labels sealed-labels/historical-launches-v1.json \
   --run-dir persona-backtest-runs/historical-launches-v1 \
@@ -268,14 +269,14 @@ other answer when output is absent or malformed.
 The interface is:
 
 ```bash
-uv run python -m tools.persona_backtest run \
+uv run --no-sync python -m tools.persona_backtest run \
   --run-dir persona-backtest-runs/historical-launches-v1
 ```
 
 The runner:
 
 1. Validates the manifest and exact pins before launching anything.
-2. Starts each case/arm job with `uv run harbor run -c <config> --yes`.
+2. Starts each case/arm job with `uv run --no-sync harbor run -c <config> --yes`.
 3. Exports both Codex auth-selection variables and removes `OPENAI_API_KEY` from
    the child environment.
 4. Runs one Harbor job at a time; each job applies its configured trial
@@ -294,7 +295,7 @@ this phase.
 The interface is:
 
 ```bash
-uv run python -m tools.persona_backtest score \
+uv run --no-sync python -m tools.persona_backtest score \
   --run-dir persona-backtest-runs/historical-launches-v1 \
   --labels sealed-labels/historical-launches-v1.json \
   --report persona-backtest-runs/historical-launches-v1/report.json

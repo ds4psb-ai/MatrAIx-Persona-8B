@@ -50,7 +50,7 @@ def test_lab_lock_and_setup_commands_are_exact() -> None:
     assert lock == {
         "schema_version": "1.0",
         "upstream_base_sha": "3202a0bf6134776735c4ab4d50de79be8c6a5e8b",
-        "persona_1m_repo": "MatrAIx2026/MatrAIx_Persona_1M_Public_Release",
+        "persona_1m_repo": "MatrAIx2026/MatrAIx_Persona_1M",
         "persona_1m_revision": "74f1edf9c9d024e6d3e412c3fda0efccfb2029c7",
         "python": "3.12",
         "codex_cli": "0.145.0",
@@ -72,7 +72,7 @@ def test_lab_lock_and_setup_commands_are_exact() -> None:
 
 - [ ] **Step 2: Run the test and observe the missing files**
 
-Run: `uv run pytest tests/persona_backtest/test_setup_contract.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_setup_contract.py -q`
 Expected: FAIL because the lock and setup script do not exist.
 
 - [ ] **Step 3: Add the exact lock and setup flow**
@@ -95,7 +95,7 @@ uv pip install --python .venv/bin/python -e .
 uv pip install --python .venv/bin/python pytest pytest-asyncio httpx \
   -e packages/playground -e packages/harbor-langsmith -e packages/rewardkit
 uvx --from huggingface-hub==0.36.0 hf download \
-  MatrAIx2026/MatrAIx_Persona_1M_Public_Release \
+  MatrAIx2026/MatrAIx_Persona_1M \
   --repo-type dataset --revision "$PERSONA_REVISION" \
   --local-dir persona/datasets/matraix-persona-1m/release
 printf '%s\n' "$PERSONA_REVISION" > \
@@ -110,7 +110,7 @@ Add `/persona-backtest-runs/` and `/sealed-labels/` to `.gitignore`.
 
 - [ ] **Step 4: Run contract and shell syntax tests**
 
-Run: `uv run pytest tests/persona_backtest/test_setup_contract.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_setup_contract.py -q`
 Expected: `1 passed`.  
 Run: `bash -n scripts/setup_persona_lab.sh`  
 Expected: exit `0`.
@@ -172,7 +172,7 @@ Use four minimal valid persona YAML files per case. Use the label-only count
 
 - [ ] **Step 2: Run focused tests and observe import failures**
 
-Run: `uv run pytest tests/persona_backtest/test_models.py tests/persona_backtest/test_cli.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_models.py tests/persona_backtest/test_cli.py -q`
 Expected: FAIL because `tools.persona_backtest` does not exist.
 
 - [ ] **Step 3: Implement immutable dataclasses and strict loaders**
@@ -235,7 +235,7 @@ handler only inside its selected branch and returns the handler's integer.
 
 - [ ] **Step 5: Run schema and CLI tests**
 
-Run: `uv run pytest tests/persona_backtest/test_models.py tests/persona_backtest/test_cli.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_models.py tests/persona_backtest/test_cli.py -q`
 Expected: all tests pass with at least `5 passed`.
 
 - [ ] **Step 6: Commit the stable data interfaces**
@@ -272,7 +272,7 @@ def test_prepare_builds_equal_pinned_arms_without_labels(tmp_path: Path) -> None
     assert all(job.expected_trials == 4 for job in manifest.jobs)
     for job in manifest.jobs:
         raw = yaml.safe_load(job.config_path.read_text())
-        assert raw["environment"] == {"type": "docker", "delete": True}
+        assert raw["environment"] == {"type": "docker", "delete": False}
         for agent in raw["agents"]:
             assert agent["model_name"] == "openai/gpt-5.6-sol"
             assert agent["kwargs"]["version"] == "0.145.0"
@@ -291,7 +291,7 @@ one attempt, and no task contains `solution/`.
 
 - [ ] **Step 2: Run the test and observe the missing preparer**
 
-Run: `uv run pytest tests/persona_backtest/test_prepare.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_prepare.py -q`
 Expected: FAIL importing `prepare_run`.
 
 - [ ] **Step 3: Materialize one shared-survey task per case**
@@ -341,12 +341,12 @@ no label path or count in the manifest.
 
 - [ ] **Step 5: Run preparation tests and an inspectable fixture prepare**
 
-Run: `uv run pytest tests/persona_backtest/test_prepare.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_prepare.py -q`
 Expected: all tests pass.  
 Run:
 
 ```bash
-uv run python -m tools.persona_backtest prepare \
+uv run --no-sync python -m tools.persona_backtest prepare \
   --cases tests/persona_backtest/fixtures/cases.yaml \
   --labels tests/persona_backtest/fixtures/labels.json \
   --run-dir /tmp/persona-backtest-prepare-check \
@@ -402,7 +402,7 @@ trial result files all exist.
 
 - [ ] **Step 2: Run tests and observe the missing runner**
 
-Run: `uv run pytest tests/persona_backtest/test_runner.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_runner.py -q`
 Expected: FAIL importing `run_jobs`.
 
 - [ ] **Step 3: Implement sequential job execution and atomic run state**
@@ -434,7 +434,7 @@ directory, launches Harbor, then runs a Python assertion over the single
 
 - [ ] **Step 5: Run unit tests and shell syntax**
 
-Run: `uv run pytest tests/persona_backtest/test_runner.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_runner.py -q`
 Expected: all tests pass.  
 Run: `bash -n scripts/smoke_codex_oauth.sh`  
 Expected: exit `0`.
@@ -492,7 +492,7 @@ assert ICC is `1.0`, plus a balanced matrix whose ICC is non-positive.
 
 - [ ] **Step 2: Run tests and observe missing functions**
 
-Run: `uv run pytest tests/persona_backtest/test_metrics.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_metrics.py -q`
 Expected: FAIL importing metric functions.
 
 - [ ] **Step 3: Implement metrics with only the standard library**
@@ -505,7 +505,7 @@ the design, `rho=max(0, icc)` for ESS, and percentile indices
 
 - [ ] **Step 4: Run metric tests**
 
-Run: `uv run pytest tests/persona_backtest/test_metrics.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_metrics.py -q`
 Expected: all tests pass with deterministic bounds.
 
 - [ ] **Step 5: Commit the metric kernel**
@@ -556,7 +556,7 @@ in the design.
 
 - [ ] **Step 2: Run tests and observe the missing scorer**
 
-Run: `uv run pytest tests/persona_backtest/test_scoring.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_scoring.py -q`
 Expected: FAIL importing scoring functions.
 
 - [ ] **Step 3: Implement exact gates and report keys**
@@ -589,9 +589,9 @@ against both controls for both losses.
 
 - [ ] **Step 5: Run scoring and combined unit tests**
 
-Run: `uv run pytest tests/persona_backtest/test_scoring.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_scoring.py -q`
 Expected: all tests pass.  
-Run: `uv run pytest tests/persona_backtest -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest -q`
 Expected: all tests pass and zero are skipped.
 
 - [ ] **Step 6: Commit scoring and gates**
@@ -608,10 +608,11 @@ git commit --no-verify -m "feat: gate persona prediction claims"
 - Create: `scripts/run_persona_backtest.sh`
 - Create: `docs/persona-backtest.md`
 - Modify: `README.md`
-- Test: `tests/persona_backtest/test_docs_and_scripts.py`
+- Test: `tests/persona_backtest/test_operator_contract.py`
 
 **Interfaces:**
-- Consumes: `<cases.yaml> <labels.json> <run-dir>`.
+- Consumes: required `--cases`, `--labels`, and `--run-dir`; optional `--seed`,
+  `--concurrency`, and `--resume`.
 - Produces: one copy-paste end-to-end command, `report.json`, and the score status as the wrapper's process exit.
 
 - [ ] **Step 1: Write documentation and wrapper contract tests**
@@ -640,7 +641,7 @@ def test_wrapper_preserves_score_exit_code() -> None:
 
 - [ ] **Step 2: Run tests and observe missing artifacts**
 
-Run: `uv run pytest tests/persona_backtest/test_docs_and_scripts.py -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest/test_operator_contract.py -q`
 Expected: FAIL because the guide and wrapper do not exist.
 
 - [ ] **Step 3: Implement the end-to-end wrapper**
@@ -648,19 +649,20 @@ Expected: FAIL because the guide and wrapper do not exist.
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-test "$#" -eq 3 || {
-  echo "usage: $0 <cases.yaml> <labels.json> <run-dir>" >&2
-  exit 64
-}
-CASES="$1"
-LABELS="$2"
-RUN_DIR="$3"
-uv run python -m tools.persona_backtest prepare \
-  --cases "$CASES" --labels "$LABELS" --run-dir "$RUN_DIR" \
-  --seed 20260813 --concurrency 4
-uv run python -m tools.persona_backtest run --run-dir "$RUN_DIR"
+# Parse --cases, --labels, --run-dir, --seed, --concurrency, and --resume.
+if ((RESUME == 0)) || [[ ! -f "$RUN_DIR/manifest.json" ]]; then
+  uv run --no-sync python -m tools.persona_backtest prepare \
+    --cases "$CASES" --labels "$LABELS" --run-dir "$RUN_DIR" \
+    --seed "$SEED" --concurrency "$CONCURRENCY"
+fi
+run_command=(uv run --no-sync python -m tools.persona_backtest run \
+  --run-dir "$RUN_DIR")
+if ((RESUME)); then
+  run_command+=(--resume)
+fi
+"${run_command[@]}"
 set +e
-uv run python -m tools.persona_backtest score \
+uv run --no-sync python -m tools.persona_backtest score \
   --run-dir "$RUN_DIR" --labels "$LABELS" --report "$RUN_DIR/report.json"
 status=$?
 set -e
@@ -677,12 +679,12 @@ section.
 
 - [ ] **Step 5: Run documentation, unit, upstream adapter, and syntax gates**
 
-Run: `uv run pytest tests/persona_backtest -q`  
+Run: `uv run --no-sync python -m pytest tests/persona_backtest -q`
 Expected: all tests pass and zero are skipped.  
 Run:
 
 ```bash
-uv run pytest tests/environment/test_persona_agents.py \
+uv run --no-sync python -m pytest tests/environment/test_persona_agents.py \
   tests/environment/test_job_recipes.py -q
 ```
 
@@ -693,7 +695,7 @@ Run:
 bash -n scripts/setup_persona_lab.sh
 bash -n scripts/smoke_codex_oauth.sh
 bash -n scripts/run_persona_backtest.sh
-uv run ruff check tools/persona_backtest tests/persona_backtest
+uv run --no-sync ruff check tools/persona_backtest tests/persona_backtest
 ```
 
 Expected: every command exits `0`.

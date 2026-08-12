@@ -75,6 +75,9 @@ people**.
 
 ## Installation
 
+For the fully pinned standalone workflow using the host's current Codex login,
+see the **[Codex OAuth persona backtest lab](docs/persona-backtest.md)**.
+
 ```bash
 git clone <repo-url> && cd MatrAIx
 uv venv --python 3.12
