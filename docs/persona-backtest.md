@@ -320,4 +320,3 @@ HOLD라면 200명 출력을 200명의 독립적인 실제 사용자 판단으로
 5. wrapper를 실행하고 종료값과 `report.json`을 함께 보관한다.
 6. 명목 trial 수뿐 아니라 entropy, ICC(1,1), effective sample size를 본다.
 7. PASS 전에는 문구/말투 실험과 예측 주장을 분리한다.
-
