@@ -1,0 +1,7 @@
+min_cases: 8
+min_valid_response_rate: 0.95
+min_median_effective_sample_ratio: 0.10
+min_median_normalized_entropy: 0.10
+bootstrap_resamples: 10000
+bootstrap_confidence: 0.95
+bootstrap_seed: 20260813
