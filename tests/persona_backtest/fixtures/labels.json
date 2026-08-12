@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "experiment_id": "fixture-v1",
+  "cases": [
+    {"case_id": "case-a", "counts": {"adopt": 987654321, "decline": 1}},
+    {"case_id": "case-b", "counts": {"adopt": 1, "decline": 3}}
+  ]
+}

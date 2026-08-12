@@ -1,0 +1,5 @@
+persona_id: fixture-b-1
+version: "1.0"
+display_name: Fixture B One
+dimensions:
+  values_priority: Stability

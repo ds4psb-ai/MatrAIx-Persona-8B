@@ -1,0 +1,5 @@
+persona_id: fixture-a-1
+version: "1.0"
+display_name: Fixture A One
+dimensions:
+  decision_style: Analytical

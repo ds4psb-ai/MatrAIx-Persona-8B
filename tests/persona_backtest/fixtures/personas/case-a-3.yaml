@@ -1,0 +1,5 @@
+persona_id: fixture-a-3
+version: "1.0"
+display_name: Fixture A Three
+dimensions:
+  risk_tolerance: Low

@@ -1,0 +1,29 @@
+schema_version: "1.0"
+experiment_id: fixture-v1
+cases:
+  - case_id: case-a
+    context: Users have seen a concise product description and its monthly price.
+    question: Which action would you take?
+    options:
+      - id: adopt
+        label: Adopt the product
+      - id: decline
+        label: Decline the product
+    matched_personas:
+      - tests/persona_backtest/fixtures/personas/case-a-1.yaml
+      - tests/persona_backtest/fixtures/personas/case-a-2.yaml
+      - tests/persona_backtest/fixtures/personas/case-a-3.yaml
+      - tests/persona_backtest/fixtures/personas/case-a-4.yaml
+  - case_id: case-b
+    context: Users have seen a second product description and its annual price.
+    question: Which action would you take?
+    options:
+      - id: adopt
+        label: Adopt the product
+      - id: decline
+        label: Decline the product
+    matched_personas:
+      - tests/persona_backtest/fixtures/personas/case-b-1.yaml
+      - tests/persona_backtest/fixtures/personas/case-b-2.yaml
+      - tests/persona_backtest/fixtures/personas/case-b-3.yaml
+      - tests/persona_backtest/fixtures/personas/case-b-4.yaml

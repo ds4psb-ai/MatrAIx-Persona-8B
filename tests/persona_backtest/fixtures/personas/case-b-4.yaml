@@ -1,0 +1,5 @@
+persona_id: fixture-b-4
+version: "1.0"
+display_name: Fixture B Four
+dimensions:
+  tech_savviness: Early adopter

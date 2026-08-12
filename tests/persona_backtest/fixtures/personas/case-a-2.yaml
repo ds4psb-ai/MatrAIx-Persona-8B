@@ -1,0 +1,5 @@
+persona_id: fixture-a-2
+version: "1.0"
+display_name: Fixture A Two
+dimensions:
+  decision_style: Intuitive
