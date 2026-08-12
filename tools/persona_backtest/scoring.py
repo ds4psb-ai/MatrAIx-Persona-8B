@@ -16,9 +16,8 @@ import yaml
 
 from tools.persona_backtest.metrics import (
     brier,
-    effective_sample_size,
     entropy,
-    icc_one_hot,
+    effective_choice_count,
     log_loss,
     paired_bootstrap,
 )
@@ -250,13 +249,24 @@ def score_run(
     cases = _case_rows(case_results, labels)
     arms = _arm_summaries(case_results)
     _add_arm_losses(arms, cases)
-    for arm in REQUIRED_ARMS:
-        if arms[arm]["valid_response_rate"] < thresholds["min_valid_response_rate"]:
-            integrity_reasons.append(
-                f"{arm} valid response rate below {thresholds['min_valid_response_rate']:.2f}"
-            )
+    for case in cases:
+        for arm in REQUIRED_ARMS:
+            rate = case["arms"][arm]["valid_response_rate"]
+            if rate < thresholds["min_valid_response_rate"]:
+                integrity_reasons.append(
+                    f"{case['case_id']}/{arm} valid response rate below "
+                    f"{thresholds['min_valid_response_rate']:.2f}"
+                )
 
     comparisons = _comparisons(cases, thresholds)
+    for control in ("shuffled", "none"):
+        for metric in ("brier", "log_loss"):
+            observed_cases = comparisons[control][metric]["case_count"]
+            if observed_cases != len(cases):
+                integrity_reasons.append(
+                    f"{control}/{metric} comparison lacks full case coverage: "
+                    f"{observed_cases}/{len(cases)}"
+                )
     if integrity_reasons:
         status = "FAIL"
         reasons = integrity_reasons
@@ -275,14 +285,20 @@ def score_run(
             integrity_failure = False
         else:
             pass_conditions = [
-                len(cases) >= thresholds["min_cases"],
+                len(cases) >= thresholds["stage_b_min_cases"],
                 all(
                     comparisons[control][metric]["lower"] > 0.0
                     for control in ("shuffled", "none")
                     for metric in ("brier", "log_loss")
                 ),
-                arms["matched"]["median_effective_sample_ratio"]
-                >= thresholds["min_median_effective_sample_ratio"],
+                all(
+                    comparisons[control]["brier"]["lower"]
+                    >= thresholds["min_brier_improvement"]
+                    for control in ("shuffled", "none")
+                ),
+                arms["matched"]["mean_brier"] <= thresholds["max_matched_mean_brier"],
+                arms["matched"]["mean_calibration_error"]
+                <= thresholds["max_matched_mean_calibration_error"],
                 arms["matched"]["median_normalized_entropy"]
                 >= thresholds["min_median_normalized_entropy"],
             ]
@@ -592,12 +608,10 @@ def _case_arm_metrics(
     )
     if valid:
         entropy_result = entropy(probabilities)
-        icc = icc_one_hot([list(choices)])
-        ess = effective_sample_size(valid, icc)
+        choice_count = effective_choice_count(entropy_result.value)
     else:
         entropy_result = None
-        icc = None
-        ess = 0.0
+        choice_count = 0.0
     return {
         "expected": expected,
         "valid": valid,
@@ -610,9 +624,7 @@ def _case_arm_metrics(
         },
         "entropy": entropy_result.value if entropy_result else None,
         "normalized_entropy": entropy_result.normalized if entropy_result else None,
-        "icc": icc,
-        "effective_sample_size": ess,
-        "effective_sample_ratio": ess / valid if valid else 0.0,
+        "effective_choice_count": choice_count,
     }
 
 
@@ -637,9 +649,14 @@ def _case_rows(
                 actual = [target[option] for option in options]
                 arm_metrics["brier"] = brier(predicted, actual)
                 arm_metrics["log_loss"] = log_loss(predicted, actual)
+                arm_metrics["calibration_error"] = math.fsum(
+                    abs(prediction - truth)
+                    for prediction, truth in zip(predicted, actual, strict=True)
+                ) / len(options)
             else:
                 arm_metrics["brier"] = None
                 arm_metrics["log_loss"] = None
+                arm_metrics["calibration_error"] = None
             row_arms[arm] = arm_metrics
         rows.append(
             {
@@ -669,7 +686,7 @@ def _arm_summaries(
             for value in values
             if value["normalized_entropy"] is not None
         ]
-        ess_values = [value["effective_sample_ratio"] for value in values]
+        choice_counts = [value["effective_choice_count"] for value in values]
         summaries[arm] = {
             "expected_responses": expected,
             "valid_responses": valid,
@@ -679,8 +696,8 @@ def _arm_summaries(
             "median_normalized_entropy": statistics.median(entropy_values)
             if entropy_values
             else 0.0,
-            "median_effective_sample_ratio": statistics.median(ess_values)
-            if ess_values
+            "median_effective_choice_count": statistics.median(choice_counts)
+            if choice_counts
             else 0.0,
         }
     return summaries
@@ -701,7 +718,7 @@ def _population(
 
 def _add_arm_losses(arms: dict[str, Any], cases: Sequence[Mapping[str, Any]]) -> None:
     for arm in REQUIRED_ARMS:
-        for metric in ("brier", "log_loss"):
+        for metric in ("brier", "log_loss", "calibration_error"):
             values = [
                 case["arms"][arm][metric]
                 for case in cases
@@ -756,13 +773,16 @@ def _hold_reasons(
     thresholds: Mapping[str, Any],
 ) -> list[str]:
     reasons: list[str] = []
-    if len(cases) < thresholds["min_cases"]:
-        reasons.append(f"case count below {thresholds['min_cases']}")
-    if (
-        arms["matched"]["median_effective_sample_ratio"]
-        < thresholds["min_median_effective_sample_ratio"]
-    ):
-        reasons.append("matched effective sample ratio below threshold")
+    if len(cases) < thresholds["stage_a_min_cases"]:
+        reasons.append(
+            f"case count below Stage-A minimum {thresholds['stage_a_min_cases']}"
+        )
+    elif len(cases) <= thresholds["stage_a_max_cases"]:
+        reasons.append("Stage-A kill-test cannot authorize prediction")
+    if len(cases) < thresholds["stage_b_min_cases"]:
+        reasons.append(
+            f"case count below Stage-B minimum {thresholds['stage_b_min_cases']}"
+        )
     if (
         arms["matched"]["median_normalized_entropy"]
         < thresholds["min_median_normalized_entropy"]
@@ -775,6 +795,17 @@ def _hold_reasons(
                 reasons.append(
                     f"matched improvement not established versus {control} on {metric}"
                 )
+        if comparisons[control]["brier"]["lower"] < thresholds["min_brier_improvement"]:
+            reasons.append(
+                f"matched Brier improvement versus {control} is below practical threshold"
+            )
+    if arms["matched"]["mean_brier"] > thresholds["max_matched_mean_brier"]:
+        reasons.append("matched absolute Brier error exceeds quality threshold")
+    if (
+        arms["matched"]["mean_calibration_error"]
+        > thresholds["max_matched_mean_calibration_error"]
+    ):
+        reasons.append("matched absolute calibration error exceeds quality threshold")
     return reasons or ["predictive gate remains inconclusive"]
 
 
@@ -840,10 +871,14 @@ def _load_thresholds(root: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("gates.yaml must be an object")
     required = {
-        "min_cases",
+        "stage_a_min_cases",
+        "stage_a_max_cases",
+        "stage_b_min_cases",
         "min_valid_response_rate",
-        "min_median_effective_sample_ratio",
         "min_median_normalized_entropy",
+        "min_brier_improvement",
+        "max_matched_mean_brier",
+        "max_matched_mean_calibration_error",
         "bootstrap_resamples",
         "bootstrap_confidence",
         "bootstrap_seed",

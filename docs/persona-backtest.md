@@ -20,7 +20,7 @@ dataset/Harbor 실험 인프라다. 현재 로컬에 고정해 받은 공개 Per
    예측하는가?
 
 첫 번째가 좋아도 두 번째가 자동으로 성립하지 않는다. 200개 응답이 모두
-비슷하면 명목 표본은 200이어도 effective sample size는 1에 가까울 수 있다.
+비슷하면 명목 응답이 200개여도 실제 선택 다양성은 한 선택지에 가까울 수 있다.
 그래서 이 실험실은 `matched`만 돌리지 않고 `shuffled`, `none` 대조군을 같은
 수로 함께 돌린다.
 
@@ -274,25 +274,29 @@ persona-backtest-runs/historical-launches-v1/
 
 ## 8. 지표가 말하는 것
 
-[gate config](../configs/persona-backtest/gates.yaml)의 기본값은 최소 8 cases,
-arm별 valid response rate 0.95, matched의 median effective-sample ratio 0.10,
-median normalized entropy 0.10, case-paired bootstrap 10,000회와 95% interval이다.
+[gate config](../configs/persona-backtest/gates.yaml)의 기본값은 Stage A 8–12 cases,
+예측 PASS용 Stage B 최소 30 cases, 각 case×arm valid response rate 0.95,
+matched median normalized entropy 0.10, Brier 개선폭 0.02, matched 평균 Brier
+상한 0.25, 평균 절대 calibration error 상한 0.15, case-paired bootstrap
+10,000회와 95% interval이다.
 
 ### 다양성과 응답 붕괴
 
 - **Shannon entropy / normalized entropy**: case 안에서 option 분포가 얼마나
   퍼졌는지 본다. 모두 같은 답이면 0이다.
-- **ICC(1,1)**: case 안 응답의 군집 의존도를 진단한다. 모두 같은 방향으로
-  움직이면 ICC가 1에 가까워진다.
-- **effective sample size**: ICC 기반 design effect를 명목 응답 수에 적용한다.
-  200명이 같은 판단으로 수렴하면 이 값이 1에 가까워질 수 있다.
+- **effective choice count (`exp(entropy)`)**: 응답이 실질적으로 몇 선택지에
+  퍼졌는지 보는 Hill number다. 모두 같은 답이면 1, 두 선택지가 균등하면 2다.
 
-이 셋은 말투의 다양성이 아니라 **선택 분포의 독립성**을 보는 진단이다.
+이 값들은 말투나 개인 응답의 독립성을 추정하지 않고 **선택 집중도**만
+진단한다. 한 번씩 생성한 범주형 응답만으로 개인 단위 ICC나 effective sample
+size를 주장하지 않는다.
 
 ### 실제 결과와의 예측 오차
 
 - **multiclass Brier score**: 예측 option 확률과 실제 집계 확률의 제곱 오차다.
 - **log loss**: 실제 분포가 예측에서 얼마나 낮은 확률을 받았는지 본다.
+- **absolute calibration error**: 예측 option 확률과 실제 집계 확률 사이 평균
+  절대 차이다.
 - **paired case bootstrap**: 같은 case에서 `control loss - matched loss`를
   계산해 matched 대 shuffled, matched 대 none의 95% interval을 만든다.
 
@@ -305,8 +309,8 @@ score와 wrapper의 종료값은 보고서 판단과 같다.
 
 | 판단 | 종료값 | 의미 |
 |---|---:|---|
-| **PASS (0)** | 0 | 완결성·다양성 gate를 통과하고, matched가 shuffled와 none 모두를 Brier와 log loss에서 95% lower bound가 0보다 크게 앞선다. `user_response_prediction` 사용이 허용된다. |
-| **HOLD (2)** | 2 | 실행은 완전하고 점수화할 수 있지만, case가 8개 미만이거나 대조군과 구분되지 않거나 응답 붕괴가 있다. 문구 다양화·가설 생성은 가능하지만 사용자 반응 예측은 보류한다. |
+| **PASS (0)** | 0 | Stage B 30개 이상의 case, 완전한 case×arm 응답, 다양성·절대 Brier·calibration gate를 통과하고, matched가 shuffled와 none 모두를 Brier와 log loss에서 앞선다. Brier 개선 CI 하한은 0.02 이상이어야 한다. |
+| **HOLD (2)** | 2 | 실행은 완전하지만 Stage A 8–12 cases뿐이거나, 실용 개선폭·절대 품질·calibration·다양성 중 하나가 부족하다. 문구 다양화·가설 생성은 가능하지만 사용자 반응 예측은 보류한다. |
 | **FAIL (3)** | 3 | label digest/config pin/필수 arm/완료 trial/valid-rate 문제가 있거나 matched가 대조군보다 명확히 나쁘다. `reasons`, `allowed_use`, `blocked_use`를 원인별로 확인한다. |
 
 adherence가 높다는 사실만으로 PASS가 되지 않는다. known-outcome 사례를
@@ -319,8 +323,10 @@ HOLD라면 200명 출력을 200명의 독립적인 실제 사용자 판단으로
 
 1. 과거 결과를 보기 전에 작성했을 법한 정보만 `cases.yaml`에 둔다.
 2. 결과 count는 별도 `labels.json`에 두고 run 중에는 열어 고치지 않는다.
-3. 최소 8개 case, 동일한 cohort 크기, 동일한 option 의미를 준비한다.
+3. Stage A kill-test에는 8–12개, 예측 PASS 평가에는 독립적인 Stage B case를
+   최소 30개 준비한다. 동일한 cohort 크기와 option 의미를 유지한다.
 4. `bash scripts/smoke_codex_oauth.sh`로 실제 OAuth consumer를 먼저 확인한다.
 5. wrapper를 실행하고 종료값과 `report.json`을 함께 보관한다.
-6. 명목 trial 수뿐 아니라 entropy, ICC(1,1), effective sample size를 본다.
+6. 명목 trial 수뿐 아니라 entropy, effective choice count, absolute Brier와
+   calibration error를 본다.
 7. PASS 전에는 문구/말투 실험과 예측 주장을 분리한다.

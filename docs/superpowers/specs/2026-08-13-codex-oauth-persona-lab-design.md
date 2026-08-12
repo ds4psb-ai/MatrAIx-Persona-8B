@@ -56,7 +56,7 @@ The upstream behavior supporting these decisions is present at the pinned base:
 - A command-line backtest with `prepare`, `run`, and `score` phases.
 - Matched, shuffled, and no-persona arms with equal trial counts.
 - A label commitment and a generated task tree that contains no label values.
-- Categorical response distributions, entropy, ICC, effective sample size,
+- Categorical response distributions, entropy, effective choice count,
   multiclass Brier score, log loss, and paired case bootstrap intervals.
 - A machine-readable report with `PASS`, `HOLD`, or `FAIL`, corresponding exit
   codes `0`, `2`, and `3`, and explicit `allowed_use` and `blocked_use` arrays.
@@ -97,7 +97,7 @@ tools/persona_backtest/
 ├── models.py                  # Strict case, label, manifest, and report models
 ├── prepare.py                 # Label commitment, task and job materialization
 ├── runner.py                  # Harbor job execution and resume behavior
-├── metrics.py                 # Entropy, ICC, ESS, losses, paired bootstrap
+├── metrics.py                 # Entropy, choice concentration, losses, paired bootstrap
 └── scoring.py                 # Artifact parsing, gates, and report writing
 tests/persona_backtest/
 ├── fixtures/                  # Tiny deterministic unlabeled/label/persona data
@@ -321,26 +321,11 @@ For each case and arm:
 - Shannon entropy: `H = -sum(p_k * ln(p_k))` over non-zero probabilities.
 - Normalized entropy: `H / ln(K)` for `K` options.
 
-The scorer also one-hot expands every valid response into `case × option`
-groups and computes one-way random-effects ICC(1,1):
-
-```text
-ICC = (MS_between - MS_within) /
-      (MS_between + (n0 - 1) * MS_within)
-```
-
-`n0` is the standard effective group size for unequal group counts. The raw ICC
-is reported; `rho = max(0, ICC)` is used for the diagnostic design effect. For a
-case with `n` valid responses:
-
-```text
-effective_sample_size = n / (1 + (n - 1) * rho)
-```
-
-Identical within-case choices yield ICC near one and effective sample size near
-one. Diverse response matrices yield ICC at or below zero, use `rho = 0`, and
-retain the observed sample size. This is reported as a model-response dependence
-diagnostic, not as a count of real human respondents.
+The scorer reports effective choice count `exp(H)`, the Hill number implied by
+the observed choice entropy. Identical choices yield one; a uniform distribution
+over `K` options yields `K`. It is a concentration diagnostic only. One
+categorical draw per persona cannot identify individual-response dependence, so
+the report does not claim ICC or effective human sample size.
 
 ### 10.2 Predictive metrics
 
@@ -361,10 +346,14 @@ interval, separately for matched versus shuffled and matched versus none.
 `configs/persona-backtest/gates.yaml` fixes these defaults:
 
 ```yaml
-min_cases: 8
+stage_a_min_cases: 8
+stage_a_max_cases: 12
+stage_b_min_cases: 30
 min_valid_response_rate: 0.95
-min_median_effective_sample_ratio: 0.10
 min_median_normalized_entropy: 0.10
+min_brier_improvement: 0.02
+max_matched_mean_brier: 0.25
+max_matched_mean_calibration_error: 0.15
 bootstrap_resamples: 10000
 bootstrap_confidence: 0.95
 bootstrap_seed: 20260813
@@ -373,12 +362,14 @@ bootstrap_seed: 20260813
 The decision order is deterministic:
 
 1. **FAIL / exit 3** when the label commitment differs, any required arm is
-   absent, any job is incomplete, any arm's overall valid-response rate is below
+   absent, any job is incomplete, any case×arm valid-response rate is below
    `0.95`, or matched personas are clearly worse than either control (the 95%
    upper bound of Brier or log-loss improvement is below zero).
-2. **PASS / exit 0** when there are at least eight cases, all completeness gates
-   pass, matched beats both controls with the 95% lower bound above zero for
-   both Brier and log loss, and both diversity medians meet their thresholds.
+2. **PASS / exit 0** only at Stage B with at least 30 cases, all completeness
+   gates pass, matched beats both controls with full case coverage and positive
+   95% lower bounds for both Brier and log loss, each Brier lower bound is at
+   least `0.02`, mean matched Brier is at most `0.25`, mean absolute calibration
+   error is at most `0.15`, and the entropy threshold passes.
 3. **HOLD / exit 2** for a complete and scoreable experiment that is neither a
    PASS nor a FAIL, including too few cases, indistinguishable controls, or
    response collapse.

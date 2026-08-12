@@ -223,7 +223,7 @@ def test_parse_decision_never_coerces_invalid_output(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("mode", "status", "exit_code"),
     [
-        ("matched_wins", "PASS", 0),
+        ("matched_wins", "HOLD", 2),
         ("inconclusive", "HOLD", 2),
         ("matched_worse", "FAIL", 3),
     ],
@@ -363,7 +363,7 @@ def test_valid_rate_below_point_nine_five_is_fail_not_imputed(
     assert matched["invalid_reasons"] == {"unknown_option": 8}
 
 
-def test_two_hundred_identical_answers_have_ess_one_and_cannot_pass(
+def test_identical_answers_have_one_effective_choice_and_cannot_pass(
     tmp_path: Path,
 ) -> None:
     run_dir, labels_path, report_path = _materialize_scoring_fixture(
@@ -379,18 +379,16 @@ def test_two_hundred_identical_answers_have_ess_one_and_cannot_pass(
 
     assert report.status == "HOLD"
     assert matched_case["normalized_entropy"] == 0.0
-    assert matched_case["icc"] == 1.0
-    assert matched_case["effective_sample_size"] == 1.0
-    assert persisted["arms"]["matched"]["median_effective_sample_ratio"] == (
-        pytest.approx(1 / 200)
-    )
+    assert matched_case["effective_choice_count"] == 1.0
+    assert "icc" not in matched_case
+    assert "effective_sample_size" not in matched_case
     assert persisted["cases"][0]["historical_distribution"] == {
         "adopt": 0.8,
         "decline": 0.2,
     }
 
 
-def test_balanced_within_case_answers_keep_full_effective_sample(
+def test_balanced_binary_answers_have_two_effective_choices(
     tmp_path: Path,
 ) -> None:
     run_dir, labels_path, report_path = _materialize_scoring_fixture(
@@ -400,9 +398,164 @@ def test_balanced_within_case_answers_keep_full_effective_sample(
     score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
     matched_case = json.loads(report_path.read_text())["cases"][0]["arms"]["matched"]
 
-    assert matched_case["icc"] <= 0.0
-    assert matched_case["effective_sample_size"] == 200.0
-    assert matched_case["effective_sample_ratio"] == 1.0
+    assert matched_case["normalized_entropy"] == pytest.approx(1.0)
+    assert matched_case["effective_choice_count"] == pytest.approx(2.0)
+
+
+def test_stage_b_matched_wins_can_pass(tmp_path: Path) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="matched_wins", case_count=30
+    )
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+
+    assert report.status == "PASS"
+    assert report.claim_allowed is True
+
+
+def test_selectively_missing_case_cannot_pass_at_overall_point_nine_five(
+    tmp_path: Path,
+) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="selective-missing", case_count=20
+    )
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    job = next(
+        item
+        for item in manifest["jobs"]
+        if item["case_id"] == "case-00" and item["arm"] == "matched"
+    )
+    job_dir = tmp_path / job["jobs_dir"] / job["job_name"]
+    for trial_dir in (path for path in job_dir.iterdir() if path.is_dir()):
+        _write_trial(
+            trial_dir,
+            [{"questionId": "decision", "value": "unknown"}],
+            task_path=job["task_path"],
+        )
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    persisted = json.loads(report_path.read_text())
+
+    assert persisted["arms"]["matched"]["valid_response_rate"] == 0.95
+    assert report.status == "FAIL"
+    assert report.claim_allowed is False
+    assert persisted["comparisons"]["shuffled"]["brier"]["case_count"] == 19
+    assert any("case-00/matched" in reason for reason in report.reasons)
+
+
+def test_matched_can_be_better_than_controls_but_too_wrong_to_pass(
+    tmp_path: Path,
+) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="absolute-quality", case_count=30
+    )
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    for record in manifest["jobs"]:
+        case_index = int(record["case_id"].split("-")[1])
+        majority = OPTIONS[case_index % 2]
+        minority = OPTIONS[(case_index + 1) % 2]
+        job_dir = tmp_path / record["jobs_dir"] / record["job_name"]
+        choices = (
+            [majority] * 2 + [minority] * 8
+            if record["arm"] == "matched"
+            else [minority] * 10
+        )
+        for trial_dir, choice in zip(
+            sorted(path for path in job_dir.iterdir() if path.is_dir()),
+            choices,
+            strict=True,
+        ):
+            _write_trial(
+                trial_dir,
+                [{"questionId": "decision", "value": choice}],
+                task_path=record["task_path"],
+            )
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    persisted = json.loads(report_path.read_text())
+
+    assert persisted["arms"]["matched"]["mean_brier"] > 0.25
+    assert all(
+        persisted["comparisons"][control]["brier"]["lower"] > 0
+        for control in ("shuffled", "none")
+    )
+    assert report.status == "HOLD"
+    assert any("absolute Brier" in reason for reason in report.reasons)
+
+
+def test_absolute_calibration_error_blocks_overconfident_prediction(
+    tmp_path: Path,
+) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="calibration-quality", case_count=30
+    )
+    labels = json.loads(labels_path.read_text())
+    for case in labels["cases"]:
+        option_order = list(case["counts"])
+        case["counts"] = {option_order[0]: 55, option_order[1]: 45}
+    _write_json(labels_path, labels)
+    manifest_path = run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["label_sha256"] = hashlib.sha256(labels_path.read_bytes()).hexdigest()
+    _write_json(manifest_path, manifest)
+
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+    persisted = json.loads(report_path.read_text())
+
+    assert persisted["arms"]["matched"]["mean_brier"] < 0.25
+    assert persisted["arms"]["matched"]["mean_calibration_error"] > 0.15
+    assert report.status == "HOLD"
+    assert any("calibration" in reason for reason in report.reasons)
+
+
+def test_negligible_lift_cannot_pass_practical_effect_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir, labels_path, report_path = _materialize_scoring_fixture(
+        tmp_path, mode="negligible-lift", case_count=30
+    )
+    from tools.persona_backtest import scoring as scoring_module
+
+    original = scoring_module._comparisons
+
+    def negligible(cases, thresholds):
+        result = original(cases, thresholds)
+        for control in ("shuffled", "none"):
+            for metric in ("brier", "log_loss"):
+                result[control][metric].update(
+                    mean=1e-12,
+                    lower=1e-12,
+                    upper=1e-12,
+                    case_count=len(cases),
+                )
+        return result
+
+    monkeypatch.setattr(scoring_module, "_comparisons", negligible)
+    report = score_run(run_dir, labels_path, report_path, repo_root=tmp_path)
+
+    assert report.status == "HOLD"
+    assert any("practical" in reason for reason in report.reasons)
+
+
+def test_gate_threshold_contract_is_preregistered() -> None:
+    root = Path(__file__).resolve().parents[2]
+    gates = yaml.safe_load(
+        (root / "configs/persona-backtest/gates.yaml").read_text(encoding="utf-8")
+    )
+
+    assert gates == {
+        "stage_a_min_cases": 8,
+        "stage_a_max_cases": 12,
+        "stage_b_min_cases": 30,
+        "min_valid_response_rate": 0.95,
+        "min_median_normalized_entropy": 0.10,
+        "min_brier_improvement": 0.02,
+        "max_matched_mean_brier": 0.25,
+        "max_matched_mean_calibration_error": 0.15,
+        "bootstrap_resamples": 10000,
+        "bootstrap_confidence": 0.95,
+        "bootstrap_seed": 20260813,
+    }
 
 
 def test_config_digest_drift_is_integrity_fail(tmp_path: Path) -> None:

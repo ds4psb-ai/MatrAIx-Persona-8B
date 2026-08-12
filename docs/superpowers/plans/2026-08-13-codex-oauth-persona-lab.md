@@ -461,15 +461,14 @@ git commit --no-verify -m "feat: run persona trials through Codex OAuth"
 - Test: `tests/persona_backtest/test_metrics.py`
 
 **Interfaces:**
-- Produces: `entropy(probabilities)`, `icc_one_hot(case_choices)`, `effective_sample_size(n, icc)`, `brier(predicted, target)`, `log_loss(predicted, target)`, and `paired_bootstrap(improvements, resamples, confidence, seed)`.
+- Produces: `entropy(probabilities)`, `effective_choice_count(entropy_value)`, `brier(predicted, target)`, `log_loss(predicted, target)`, and `paired_bootstrap(improvements, resamples, confidence, seed)`.
 
 - [ ] **Step 1: Write hand-calculated metric tests**
 
 ```python
-def test_entropy_and_effective_sample_size_detect_collapse() -> None:
+def test_entropy_and_effective_choice_count_detect_concentration() -> None:
     assert entropy([1.0, 0.0]).normalized == 0.0
-    assert effective_sample_size(200, 1.0) == 1.0
-    assert effective_sample_size(200, -0.2) == 200.0
+    assert effective_choice_count(entropy([1.0, 0.0]).value) == 1.0
 
 
 def test_losses_reward_the_known_distribution() -> None:
@@ -487,8 +486,7 @@ def test_bootstrap_is_paired_and_deterministic() -> None:
     assert first.lower > 0.0
 ```
 
-Add a one-hot matrix where every response within each case is identical and
-assert ICC is `1.0`, plus a balanced matrix whose ICC is non-positive.
+Add a uniform four-option distribution whose effective choice count is four.
 
 - [ ] **Step 2: Run tests and observe missing functions**
 
@@ -497,9 +495,8 @@ Expected: FAIL importing metric functions.
 
 - [ ] **Step 3: Implement metrics with only the standard library**
 
-Use natural logarithms, `1e-15` probability clipping only inside log loss, the
-unscaled multiclass Brier definition, the one-way random-effects formula from
-the design, `rho=max(0, icc)` for ESS, and percentile indices
+Use natural logarithms, `exp(H)` for effective choice count, `1e-15` probability
+clipping only inside log loss, the unscaled multiclass Brier definition, and percentile indices
 `floor((1-confidence)/2 * (resamples-1))` and
 `ceil((1-(1-confidence)/2) * (resamples-1))` for bootstrap bounds.
 
@@ -539,7 +536,7 @@ def test_invalid_decision_is_counted_not_coerced(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("fixture_name", "status", "exit_code"),
     [
-        ("matched_wins", "PASS", 0),
+        ("matched_wins-stage-a", "HOLD", 2),
         ("inconclusive", "HOLD", 2),
         ("incomplete", "FAIL", 3),
     ],
@@ -564,10 +561,14 @@ Expected: FAIL importing scoring functions.
 Write gates:
 
 ```yaml
-min_cases: 8
+stage_a_min_cases: 8
+stage_a_max_cases: 12
+stage_b_min_cases: 30
 min_valid_response_rate: 0.95
-min_median_effective_sample_ratio: 0.10
 min_median_normalized_entropy: 0.10
+min_brier_improvement: 0.02
+max_matched_mean_brier: 0.25
+max_matched_mean_calibration_error: 0.15
 bootstrap_resamples: 10000
 bootstrap_confidence: 0.95
 bootstrap_seed: 20260813

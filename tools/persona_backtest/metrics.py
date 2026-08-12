@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 import random
 from numbers import Real
-from typing import TypeAlias
 
 
 @dataclass(frozen=True)
@@ -39,10 +38,6 @@ class BootstrapInterval:
         return self.mean
 
 
-Choice: TypeAlias = Hashable
-ChoiceRows: TypeAlias = Mapping[Hashable, Sequence[Choice]] | Sequence[Sequence[Choice]]
-
-
 def entropy(probabilities: Sequence[float]) -> EntropyResult:
     """Return natural-log Shannon entropy and entropy normalized to ``[0, 1]``."""
 
@@ -53,74 +48,13 @@ def entropy(probabilities: Sequence[float]) -> EntropyResult:
     return EntropyResult(value=raw, normalized=_positive_zero(normalized))
 
 
-def icc_one_hot(case_choices: ChoiceRows) -> float:
-    """Compute one-way random-effects ICC(1,1) over case-option groups.
+def effective_choice_count(entropy_value: float) -> float:
+    """Return Hill number exp(H), an honest count of occupied choice diversity."""
 
-    ``case_choices`` may contain raw categorical choices grouped by case, or an
-    explicit ``case × response × option`` one-hot matrix. Raw option identifiers
-    are used only for equality, so renaming or reordering them cannot affect the
-    result.
-    """
-
-    is_mapping = isinstance(case_choices, Mapping)
-    rows = _materialize_case_rows(case_choices)
-    groups = (
-        _explicit_one_hot_groups([rows])
-        if not is_mapping and _is_one_hot_response_matrix(rows)
-        else _one_hot_groups(rows)
-    )
-    group_count = len(groups)
-    group_sizes = [len(group) for group in groups]
-    observation_count = sum(group_sizes)
-
-    grand_mean = math.fsum(math.fsum(group) for group in groups) / observation_count
-    total_ss = math.fsum(
-        (observation - grand_mean) ** 2 for group in groups for observation in group
-    )
-    # A single observed category produces an all-one matrix. There is no
-    # estimable variance, but this is the strongest possible response collapse.
-    if math.isclose(total_ss, 0.0, rel_tol=0.0, abs_tol=1e-15):
-        return 1.0
-    if group_count < 2 or observation_count <= group_count:
-        raise ValueError(
-            "ICC requires at least two groups with residual degrees of freedom"
-        )
-
-    means = [math.fsum(group) / len(group) for group in groups]
-    ss_between = math.fsum(
-        size * (mean - grand_mean) ** 2
-        for size, mean in zip(group_sizes, means, strict=True)
-    )
-    ss_within = math.fsum(
-        (observation - mean) ** 2
-        for group, mean in zip(groups, means, strict=True)
-        for observation in group
-    )
-    ms_between = ss_between / (group_count - 1)
-    ms_within = ss_within / (observation_count - group_count)
-    n0 = (
-        observation_count
-        - math.fsum(size * size for size in group_sizes) / observation_count
-    ) / (group_count - 1)
-    denominator = ms_between + (n0 - 1.0) * ms_within
-    if math.isclose(denominator, 0.0, rel_tol=0.0, abs_tol=1e-15):
-        return 1.0
-
-    result = (ms_between - ms_within) / denominator
-    # Round-off can exceed the theoretical upper bound by a few ulps.
-    return min(1.0, max(-1.0, _positive_zero(result)))
-
-
-def effective_sample_size(n: int, icc: float) -> float:
-    """Apply the ICC design effect, treating non-positive ICC as no dependence."""
-
-    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
-        raise ValueError("n must be a positive integer")
-    coefficient = _finite_number("icc", icc)
-    if coefficient < -1.0 or coefficient > 1.0:
-        raise ValueError("icc must be between -1 and 1")
-    rho = max(0.0, coefficient)
-    return n / (1.0 + (n - 1) * rho)
+    value = _finite_number("entropy", entropy_value)
+    if value < 0.0:
+        raise ValueError("entropy must be non-negative")
+    return math.exp(value)
 
 
 def brier(predicted: Sequence[float], target: Sequence[float]) -> float:
@@ -212,89 +146,6 @@ def _finite_number(name: str, value: float) -> float:
     return result
 
 
-def _materialize_case_rows(case_choices: ChoiceRows) -> list[list[Choice]]:
-    source = (
-        case_choices.values() if isinstance(case_choices, Mapping) else case_choices
-    )
-    if isinstance(source, (str, bytes)):
-        raise ValueError("case_choices must contain response sequences")
-    try:
-        rows = [list(row) for row in source]
-    except TypeError as error:
-        raise ValueError("case_choices must contain response sequences") from error
-    if not rows or any(not row for row in rows):
-        raise ValueError("case_choices and every case must contain responses")
-    return rows
-
-
-def _one_hot_groups(rows: list[list[Choice]]) -> list[list[float]]:
-    first = rows[0][0]
-    if _looks_like_vector(first):
-        return _explicit_one_hot_groups(rows)
-
-    options: dict[Choice, None] = {}
-    for row in rows:
-        for choice in row:
-            try:
-                options.setdefault(choice, None)
-            except TypeError as error:
-                raise ValueError("categorical choices must be hashable") from error
-    return [
-        [1.0 if choice == option else 0.0 for choice in row]
-        for row in rows
-        for option in options
-    ]
-
-
-def _looks_like_vector(value: object) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-
-
-def _is_one_hot_response_matrix(rows: list[list[Choice]]) -> bool:
-    option_count = len(rows[0])
-    if option_count == 0 or any(len(row) != option_count for row in rows):
-        return False
-    try:
-        vectors = [
-            tuple(_finite_number("one-hot vector", value) for value in row)
-            for row in rows
-        ]
-    except ValueError:
-        return False
-    return all(
-        all(value in (0.0, 1.0) for value in vector) and sum(vector) == 1.0
-        for vector in vectors
-    )
-
-
-def _explicit_one_hot_groups(rows: list[list[Choice]]) -> list[list[float]]:
-    first = rows[0][0]
-    assert isinstance(first, Sequence)
-    option_count = len(first)
-    if option_count == 0:
-        raise ValueError("one-hot vectors must not be empty")
-
-    matrix: list[list[tuple[float, ...]]] = []
-    for row in rows:
-        matrix_row: list[tuple[float, ...]] = []
-        for observation in row:
-            if not _looks_like_vector(observation) or len(observation) != option_count:
-                raise ValueError("one-hot vectors must have a consistent size")
-            vector = tuple(
-                _finite_number("one-hot vector", value) for value in observation
-            )
-            if any(value not in (0.0, 1.0) for value in vector) or sum(vector) != 1.0:
-                raise ValueError("each response must be a valid one-hot vector")
-            matrix_row.append(vector)
-        matrix.append(matrix_row)
-
-    return [
-        [observation[option_index] for observation in row]
-        for row in matrix
-        for option_index in range(option_count)
-    ]
-
-
 def _positive_zero(value: float) -> float:
     return 0.0 if value == 0.0 else value
 
@@ -303,9 +154,8 @@ __all__ = [
     "BootstrapInterval",
     "EntropyResult",
     "brier",
-    "effective_sample_size",
     "entropy",
-    "icc_one_hot",
+    "effective_choice_count",
     "log_loss",
     "paired_bootstrap",
 ]

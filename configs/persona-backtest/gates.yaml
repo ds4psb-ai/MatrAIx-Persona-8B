@@ -1,7 +1,11 @@
-min_cases: 8
+stage_a_min_cases: 8
+stage_a_max_cases: 12
+stage_b_min_cases: 30
 min_valid_response_rate: 0.95
-min_median_effective_sample_ratio: 0.10
 min_median_normalized_entropy: 0.10
+min_brier_improvement: 0.02
+max_matched_mean_brier: 0.25
+max_matched_mean_calibration_error: 0.15
 bootstrap_resamples: 10000
 bootstrap_confidence: 0.95
 bootstrap_seed: 20260813
