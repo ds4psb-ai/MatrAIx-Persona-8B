@@ -24,6 +24,7 @@ from tools.persona_backtest.models import (
     load_cases,
     load_labels,
 )
+from tools.persona_backtest.provenance import task_tree_sha256
 
 
 _ARM_ORDER = ("matched", "shuffled", "none")
@@ -54,6 +55,7 @@ class JobRecord:
     job_name: str
     jobs_dir: Path
     task_path: Path
+    task_sha256: str
     config_path: Path
     config_sha256: str
     expected_trials: int
@@ -171,10 +173,13 @@ def _materialize(
     run_relative = destination.relative_to(root)
     case_by_id = {case.case_id: case for case in cases.cases}
     task_paths: dict[str, Path] = {}
+    task_digests: dict[str, str] = {}
     for case in cases.cases:
         task_relative = run_relative / "tasks" / case.case_id
         task_paths[case.case_id] = task_relative
-        _write_task(staging / "tasks" / case.case_id, case, root)
+        staging_task = staging / "tasks" / case.case_id
+        _write_task(staging_task, case, root)
+        task_digests[case.case_id] = task_tree_sha256(staging_task)
 
     records: list[JobRecord] = []
     jobs_relative = run_relative / "jobs"
@@ -223,6 +228,7 @@ def _materialize(
                     job_name=job_name,
                     jobs_dir=jobs_relative,
                     task_path=task_paths[case.case_id],
+                    task_sha256=task_digests[case.case_id],
                     config_path=config_relative,
                     config_sha256=hashlib.sha256(config_bytes).hexdigest(),
                     expected_trials=cohort_size,
@@ -396,6 +402,7 @@ def _manifest_payload(manifest: RunManifest) -> dict[str, object]:
                 "job_name": job.job_name,
                 "jobs_dir": job.jobs_dir.as_posix(),
                 "task_path": job.task_path.as_posix(),
+                "task_sha256": job.task_sha256,
                 "config_path": job.config_path.as_posix(),
                 "config_sha256": job.config_sha256,
                 "expected_trials": job.expected_trials,

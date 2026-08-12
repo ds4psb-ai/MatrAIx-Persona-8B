@@ -88,6 +88,7 @@ def test_prepare_builds_equal_pinned_arms_without_labels(
             "job_name",
             "jobs_dir",
             "task_path",
+            "task_sha256",
             "config_path",
             "config_sha256",
             "expected_trials",
@@ -103,6 +104,26 @@ def test_prepare_builds_equal_pinned_arms_without_labels(
         assert all(not path.is_absolute() for path in job.persona_paths)
         config_bytes = (REPO_ROOT / job.config_path).read_bytes()
         assert hashlib.sha256(config_bytes).hexdigest() == job.config_sha256
+        task_files = sorted(
+            path for path in (REPO_ROOT / job.task_path).rglob("*") if path.is_file()
+        )
+        task_entries = [
+            {
+                "path": path.relative_to(REPO_ROOT / job.task_path).as_posix(),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "size": len(path.read_bytes()),
+            }
+            for path in task_files
+        ]
+        expected_task_sha256 = hashlib.sha256(
+            json.dumps(
+                task_entries,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        assert job.task_sha256 == expected_task_sha256
 
         raw = _load_config(job.config_path)
         assert raw["n_concurrent_trials"] == 2

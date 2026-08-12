@@ -14,6 +14,12 @@ from typing import Any, Callable, Mapping
 
 import yaml
 
+from tools.persona_backtest.provenance import (
+    task_tree_sha256,
+    validate_job_provenance,
+    write_prediction_commitment,
+)
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _MANIFEST_KEYS = {
@@ -32,6 +38,7 @@ _JOB_KEYS = {
     "job_name",
     "jobs_dir",
     "task_path",
+    "task_sha256",
     "config_path",
     "config_sha256",
     "expected_trials",
@@ -81,6 +88,7 @@ class _PreparedJob:
     job_name: str
     jobs_dir: Path
     task_path: Path
+    task_sha256: str
     config_path: Path
     config_argument: str
     expected_trials: int
@@ -122,7 +130,7 @@ def run_jobs(
     state_path = destination / "run-state.json"
 
     for job in jobs:
-        if resume and _completion_error(job) is None:
+        if resume and _completion_error(job, destination, root) is None:
             now = _timestamp()
             state["jobs"].append(
                 {
@@ -180,7 +188,7 @@ def run_jobs(
             process_error = f"unable to launch Harbor: {exc}"
 
         if return_code == 0:
-            incomplete = _completion_error(job)
+            incomplete = _completion_error(job, destination, root)
             if incomplete is not None:
                 return_code = 1
                 process_error = (
@@ -203,10 +211,22 @@ def run_jobs(
 
         _atomic_write_json(state_path, state)
 
+    try:
+        commitment = write_prediction_commitment(destination, repo_root=root)
+    except (OSError, ValueError) as exc:
+        finished_at = _timestamp()
+        state["status"] = "failed"
+        state["updated_at"] = finished_at
+        state["finished_at"] = finished_at
+        state["error"] = f"unable to finalize prediction commitment: {exc}"
+        _atomic_write_json(state_path, state)
+        return 1
+
     finished_at = _timestamp()
     state["status"] = "completed"
     state["updated_at"] = finished_at
     state["finished_at"] = finished_at
+    state["prediction_commitment_sha256"] = commitment["root_sha256"]
     _atomic_write_json(state_path, state)
     return 0
 
@@ -289,6 +309,18 @@ def _parse_job(
     task_path, _ = _resolve_manifest_path(
         value["task_path"], root, f"jobs[{index}].task_path"
     )
+    expected_task_digest = value["task_sha256"]
+    if (
+        not isinstance(expected_task_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_task_digest) is None
+    ):
+        raise ValueError(f"jobs[{index}].task_sha256 must be a SHA-256 digest")
+    try:
+        observed_task_digest = task_tree_sha256(task_path)
+    except ValueError as exc:
+        raise ValueError(f"invalid task tree for {job_name!r}: {exc}") from exc
+    if observed_task_digest != expected_task_digest:
+        raise ValueError(f"task tree sha256 mismatch for {job_name!r}")
     config_path, config_argument = _resolve_manifest_path(
         value["config_path"], root, f"jobs[{index}].config_path"
     )
@@ -321,6 +353,7 @@ def _parse_job(
         job_name=job_name,
         jobs_dir=jobs_dir,
         task_path=task_path,
+        task_sha256=expected_task_digest,
         config_path=config_path,
         config_argument=config_argument,
         expected_trials=expected_trials,
@@ -427,7 +460,7 @@ def _validate_job_config(
         raise ValueError(f"config persona paths mismatch for {job.job_name!r}")
 
 
-def _completion_error(job: _PreparedJob) -> str | None:
+def _completion_error(job: _PreparedJob, run_dir: Path, root: Path) -> str | None:
     result_path = job.output_dir / "result.json"
     try:
         result = _read_json_object(result_path, "Harbor job result")
@@ -471,6 +504,13 @@ def _completion_error(job: _PreparedJob) -> str | None:
         survey = trial_dir / "artifacts/app/output/survey_result.json"
         if not survey.is_file():
             return f"trial {trial_dir.name!r} is missing survey_result.json"
+    provenance = validate_job_provenance(
+        run_dir,
+        job.job_name,
+        repo_root=root,
+    )
+    if not provenance.ok:
+        return provenance.errors[0]
     return None
 
 

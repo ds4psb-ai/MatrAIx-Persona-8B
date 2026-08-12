@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from tools.persona_backtest.runner import run_jobs
+from tools.persona_backtest.provenance import validate_run_provenance
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +23,27 @@ LOCK = json.loads(
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _task_digest(task_dir: Path) -> str:
+    entries = []
+    for path in sorted(item for item in task_dir.rglob("*") if item.is_file()):
+        data = path.read_bytes()
+        entries.append(
+            {
+                "path": path.relative_to(task_dir).as_posix(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            }
+        )
+    return hashlib.sha256(
+        json.dumps(
+            entries,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _materialize_run(
@@ -39,6 +61,11 @@ def _materialize_run(
         case_id = f"case-{index}"
         arm = "none"
         job_name = f"fixture__{case_id}__{arm}"
+        task_path = run_dir / "tasks" / case_id
+        task_path.mkdir(parents=True, exist_ok=True)
+        (task_path / "instruction.md").write_text(
+            f"Choose for {case_id}.\n", encoding="utf-8"
+        )
         config_path = run_dir / "configs" / f"{case_id}.{arm}.yaml"
         config = {
             "job_name": job_name,
@@ -71,6 +98,7 @@ def _materialize_run(
                 "job_name": job_name,
                 "jobs_dir": jobs_relative.as_posix(),
                 "task_path": (run_relative / "tasks" / case_id).as_posix(),
+                "task_sha256": _task_digest(task_path),
                 "config_path": config_relative.as_posix(),
                 "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
                 "expected_trials": 2,
@@ -99,10 +127,50 @@ def _job_from_command(repo: Path, command: list[str]) -> tuple[dict[str, Any], P
     return config, job_dir
 
 
+def _prepared_config_for_job(job_dir: Path) -> dict[str, Any]:
+    run_dir = job_dir.parent.parent
+    for config_path in (run_dir / "configs").glob("*.yaml"):
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        if config["job_name"] == job_dir.name:
+            return config
+    raise AssertionError(f"missing prepared config for {job_dir}")
+
+
 def _write_complete_job(job_dir: Path, *, expected_trials: int = 2) -> None:
+    config = _prepared_config_for_job(job_dir)
+    repo_root = job_dir.parent
+    for _ in Path(config["jobs_dir"]).parts:
+        repo_root = repo_root.parent
+    job_id = f"job-{job_dir.name}"
+    task_path = config["tasks"][0]["path"]
+    task_checksum = hashlib.sha256(task_path.encode()).hexdigest()
+    expanded_agents = [
+        agent for agent in config["agents"] for _ in range(config["n_attempts"])
+    ]
+    assert len(expanded_agents) == expected_trials
+    _write_json(job_dir / "config.json", config)
+    _write_json(
+        job_dir / "lock.json",
+        {
+            "schema_version": 1,
+            "trials": [
+                {
+                    "task": {
+                        "path": task_path,
+                        "digest": f"sha256:{task_checksum}",
+                    },
+                    "agent": agent,
+                    "environment": config["environment"],
+                    "verifier": {"disable": False},
+                }
+                for agent in expanded_agents
+            ],
+        },
+    )
     _write_json(
         job_dir / "result.json",
         {
+            "id": job_id,
             "finished_at": "2026-08-13T01:00:00Z",
             "n_total_trials": expected_trials,
             "stats": {
@@ -114,19 +182,80 @@ def _write_complete_job(job_dir: Path, *, expected_trials: int = 2) -> None:
             },
         },
     )
-    for index in range(expected_trials):
+    for index, agent in enumerate(expanded_agents):
         trial_dir = job_dir / f"trial-{index}"
+        trial_config = {
+            "task": {"path": task_path},
+            "trial_name": trial_dir.name,
+            "trials_dir": f"{config['jobs_dir']}/{config['job_name']}",
+            "agent": agent,
+            "environment": config["environment"],
+            "verifier": {"disable": False},
+            "job_id": job_id,
+        }
+        _write_json(trial_dir / "config.json", trial_config)
         _write_json(
             trial_dir / "result.json",
             {
+                "task_name": f"application/persona-backtest-{Path(task_path).name}",
+                "trial_name": trial_dir.name,
+                "task_id": {"path": task_path},
+                "task_checksum": task_checksum,
+                "config": trial_config,
+                "agent_info": {
+                    "name": agent["name"],
+                    "version": "0.145.0",
+                    "model_info": {
+                        "name": "gpt-5.6-sol",
+                        "provider": "openai",
+                    },
+                },
+                "verifier_result": {"rewards": {"reward": 1.0}},
                 "finished_at": "2026-08-13T01:00:00Z",
                 "exception_info": None,
             },
         )
         _write_json(
             trial_dir / "artifacts/app/output/survey_result.json",
-            {"answers": [{"questionId": "decision", "value": "adopt"}]},
+            {
+                "answers": [{"questionId": "decision", "value": "adopt"}],
+                "trajectory": [
+                    {
+                        "actor": "user",
+                        "action": "answer_question",
+                        "outcome": {"questionId": "decision", "value": "adopt"},
+                    }
+                ],
+            },
         )
+        _write_json(
+            trial_dir / "verifier/structured_output.json",
+            {
+                "schemaVersion": "1.0",
+                "artifactType": "matraix.trial_evaluation",
+                "taskType": "survey",
+                "presenceCheck": {
+                    "passed": True,
+                    "requiredArtifacts": ["survey_result.json"],
+                    "missingArtifacts": [],
+                },
+                "sourceArtifacts": {"surveyResult": "/app/output/survey_result.json"},
+                "contexts": [{"key": "question.decision"}],
+                "fields": [{"key": "question.decision.response", "value": "adopt"}],
+            },
+        )
+        reward = trial_dir / "verifier/reward.txt"
+        reward.parent.mkdir(parents=True, exist_ok=True)
+        reward.write_text("1\n", encoding="utf-8")
+        persona_path = agent["kwargs"].get("persona_path")
+        if persona_path is not None:
+            _write_json(
+                trial_dir / "persona_meta.json",
+                {
+                    "persona_path": str((repo_root / persona_path).resolve()),
+                    "agent": "persona-codex",
+                },
+            )
 
 
 def _successful_runner(
@@ -216,6 +345,9 @@ def test_runner_forces_oauth_isolates_labels_and_persists_atomic_state(
     assert [job["status"] for job in state["jobs"]] == ["completed", "completed"]
     assert [job["return_code"] for job in state["jobs"]] == [0, 0]
     assert all(job["started_at"] and job["finished_at"] for job in state["jobs"])
+    assert state["prediction_commitment_sha256"]
+    assert (run_dir / "prediction-commitment.json").is_file()
+    assert validate_run_provenance(run_dir, repo_root=repo).ok is True
     assert not (run_dir / "run-state.json.tmp").exists()
 
 
@@ -242,7 +374,7 @@ def test_runner_resolves_generated_paths_from_repo_root_at_any_run_depth(
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("defect", ["pins", "hash", "config_model"])
+@pytest.mark.parametrize("defect", ["pins", "hash", "config_model", "task"])
 def test_runner_rejects_drift_before_launch(tmp_path: Path, defect: str) -> None:
     """Catch validation that starts earlier jobs before discovering drift."""
     repo = tmp_path / "lab"
@@ -254,6 +386,9 @@ def test_runner_rejects_drift_before_launch(tmp_path: Path, defect: str) -> None
         manifest["pins"]["reasoning_effort"] = "high"
     elif defect == "hash":
         second["config_sha256"] = "0" * 64
+    elif defect == "task":
+        task_path = repo / second["task_path"] / "instruction.md"
+        task_path.write_text("mutated after prepare\n", encoding="utf-8")
     else:
         config_path = repo / second["config_path"]
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -265,7 +400,7 @@ def test_runner_rejects_drift_before_launch(tmp_path: Path, defect: str) -> None
     _write_json(manifest_path, manifest)
     calls: list[object] = []
 
-    with pytest.raises(ValueError, match="pin|sha256|model"):
+    with pytest.raises(ValueError, match="pin|sha256|model|task"):
         run_jobs(
             run_dir,
             repo_root=repo,
