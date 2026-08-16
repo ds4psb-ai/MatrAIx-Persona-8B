@@ -56,6 +56,7 @@ def test_harbor_factory_registers_matraix_persona_agents() -> None:
         "matraix.agents.persona.cocoa:PersonaCocoa",
         "matraix.agents.persona.gemini_cli:PersonaGeminiCli",
         "matraix.agents.persona.codex:PersonaCodex",
+        "matraix.agents.persona.cursor_cli:PersonaCursorCli",
     ]
 
     for import_path in expected_imports:

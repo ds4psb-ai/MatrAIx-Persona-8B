@@ -59,6 +59,10 @@ PERSONA_MODEL_KNOB_META: Dict[str, Dict[str, str]] = {
         "label": "GPT-5.5",
         "description": "OpenAI computer-use CUA (default OpenAI desktop CUA model).",
     },
+    "cursor/grok-4.6": {
+        "label": "Grok 4.6 · Cursor CLI",
+        "description": "Cursor subscription Grok via persona-cursor-cli (agent login / auth.json).",
+    },
     "dashscope/qwen3.6-plus-2026-04-02": {
         "label": "Qwen 3.6 Plus · Apr 2026",
         "description": "Pinned DashScope release — use for reproducible runs.",

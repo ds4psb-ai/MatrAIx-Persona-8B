@@ -14,6 +14,7 @@ CLI_WEB_HARNESS_NAMES = frozenset(
     {
         "persona-claude-code",
         "persona-codex",
+        "persona-cursor-cli",
         "persona-gemini-cli",
     }
 )

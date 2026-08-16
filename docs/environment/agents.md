@@ -56,14 +56,14 @@ Web/CUA agents (`persona-browser-use`, `persona-computer-1`, …) and auto agent
 CLI wrapper agents (`persona-claude-code`, …) pass `-m` through to the same field.
 
 Supported persona models in Playground include Anthropic (`anthropic/claude-*`),
-OpenAI (`openai/gpt-4o*`), and DashScope OpenAI-compatible models
-(`dashscope/qwen3.6-plus-2026-04-02`, `dashscope/qwen3.7-max`,
-`dashscope/deepseek-v4-pro`, …). Set `DASHSCOPE_API_KEY` (and optional
-`DASHSCOPE_API_BASE`) when using `dashscope/*` — the same `-m` value applies to
-auto survey/chat and Docker web/CUA agents. CLI harness agents
-(`persona-claude-code`, `persona-gemini-cli`, `persona-codex`) stay
-vendor-locked. Other LiteLLM-compatible ids may work if the matching API key is
-set.
+OpenAI (`openai/gpt-4o*`), Cursor CLI (`cursor/grok-4.6`), and DashScope
+OpenAI-compatible models (`dashscope/qwen3.6-plus-2026-04-02`,
+`dashscope/qwen3.7-max`, `dashscope/deepseek-v4-pro`, …). Set
+`DASHSCOPE_API_KEY` (and optional `DASHSCOPE_API_BASE`) when using `dashscope/*`
+— the same `-m` value applies to auto survey/chat and Docker web/CUA agents. CLI
+harness agents (`persona-claude-code`, `persona-gemini-cli`, `persona-codex`,
+`persona-cursor-cli`) stay vendor-locked. Other LiteLLM-compatible ids may work
+if the matching API key is set.
 
 ## Persona agents
 
@@ -74,6 +74,7 @@ set.
 | `persona-claude-code` | survey<br>chat | Docker CLI harness — use with `--execution-mode force_docker`, not Mode auto | [product-feedback](../../application/tasks/example-survey_product-feedback)<br>[acme-support-api](../../application/tasks/example-chat-api_support_chatbot)<br>[acme-support-mcp](../../application/tasks/example-chat-mcp_support_chatbot) |
 | `persona-gemini-cli` | survey<br>chat | Same role as `persona-claude-code`; Google Gemini CLI | [product-feedback](../../application/tasks/example-survey_product-feedback) |
 | `persona-codex` | survey<br>chat | Same role as `persona-claude-code`; OpenAI Codex CLI | [product-feedback](../../application/tasks/example-survey_product-feedback) |
+| `persona-cursor-cli` | survey<br>chat | Same role as `persona-claude-code`; Cursor CLI (Grok / Composer on the Cursor subscription) | [product-feedback](../../application/tasks/example-survey_product-feedback) |
 | `persona-openhands-sdk` | web | Python Playwright in the terminal (DOM selectors); fast, CI-friendly | [quote-choice-playwright](../../application/tasks/example-web-playwright_quote-choice) |
 | `persona-browser-use` | web | browser-use agent loop over Chromium | [laptop-choice-browser-use](../../application/tasks/example-web-browser-use_laptop-choice) |
 | `persona-cocoa` | web | browser + shell + files in one container | [plan-choice-cocoa](../../application/tasks/example-web-cocoa_plan-choice) |
@@ -109,6 +110,7 @@ differ by agent:
 | `persona-claude-code` | `ANTHROPIC_API_KEY` (or subscription — see below) | Anthropic models |
 | `persona-gemini-cli` | `GEMINI_API_KEY` (or subscription — see below) | Google models, e.g. `google/gemini-2.5-pro` |
 | `persona-codex` | `OPENAI_API_KEY` (or subscription — see below) | OpenAI models, e.g. `openai/gpt-4o` |
+| `persona-cursor-cli` | `CURSOR_API_KEY` (or subscription — see below) | Cursor models, e.g. `cursor/grok-4.6` |
 | `persona-openhands-sdk` | **`LLM_API_KEY`** (or `DASHSCOPE_API_KEY` when `-m` is `dashscope/*`) | Not the provider-native name for Anthropic/OpenAI. Map before run, e.g. `export LLM_API_KEY="$ANTHROPIC_API_KEY"` (match `-m`). DashScope models auto-map `DASHSCOPE_API_KEY` → `LLM_API_KEY`. |
 | `persona-browser-use` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DASHSCOPE_API_KEY`, or `LLM_API_KEY` | DashScope: set `DASHSCOPE_API_KEY` (+ optional `DASHSCOPE_API_BASE`). |
 | `persona-cocoa` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DASHSCOPE_API_KEY`, or `LLM_API_KEY` | Task image must be AIO Sandbox-based. |
@@ -142,7 +144,7 @@ Variable names per agent: see the export blocks below.
 
 ### CLI subscription auth (optional)
 
-For **`persona-claude-code`**, **`persona-codex`**, and **`persona-gemini-cli`**, the
+For **`persona-claude-code`**, **`persona-codex`**, **`persona-cursor-cli`**, and **`persona-gemini-cli`**, the
 default path is an **API key** on the Matraix Playground runner (the machine that launches Docker
 trials). If you already use the vendor CLI through a **subscription**, you can opt in
 instead — Matraix Playground uploads your local credential file into the trial container.
@@ -153,15 +155,16 @@ uncomment the matching block, restart the backend (`run_dev.sh` / `run_demo.sh`)
 | Harness | Host setup (once) | Enable in `.env.local` or shell |
 |---------|-------------------|----------------------------------|
 | `persona-codex` | `codex login` → `~/.codex/auth.json` | `CODEX_FORCE_AUTH_JSON=1` |
+| `persona-cursor-cli` | `agent login` → macOS keychain (exported to `~/.cursor/auth.json`) | `CURSOR_FORCE_AUTH_JSON=1` |
 | `persona-claude-code` | `claude setup-token` → paste token | `CLAUDE_FORCE_OAUTH=1` and `CLAUDE_CODE_OAUTH_TOKEN=...` |
 | `persona-gemini-cli` | Gemini CLI login → `~/.gemini/oauth_creds.json` | `GEMINI_FORCE_OAUTH=1` |
 
-Optional explicit paths: `CODEX_AUTH_JSON_PATH`, `GEMINI_OAUTH_CREDS_PATH`.
+Optional explicit paths: `CODEX_AUTH_JSON_PATH`, `CURSOR_AUTH_JSON_PATH`, `GEMINI_OAUTH_CREDS_PATH`.
 
 If both an API key and subscription flags are set, **API keys win** unless you set
-`CLAUDE_FORCE_OAUTH=1` or `CODEX_FORCE_AUTH_JSON=1` (Claude/Codex drop the key and
-use subscription). Match `-m` / Playground persona model to the harness vendor as
-usual.
+`CLAUDE_FORCE_OAUTH=1`, `CODEX_FORCE_AUTH_JSON=1`, or `CURSOR_FORCE_AUTH_JSON=1`
+(the FORCE flags drop the key and use the subscription). Match `-m` / Playground
+persona model to the harness vendor as usual.
 
 Web CLI runs (Playground **Web → CLI family**) use the same runner credentials; see
 [web-interaction.md](web-interaction.md) § CLI harness on web tasks.

@@ -77,6 +77,9 @@ class AgentFactory:
             "matraix.agents.persona.gemini_cli:PersonaGeminiCli"
         ),
         AgentName.PERSONA_CODEX: "matraix.agents.persona.codex:PersonaCodex",
+        AgentName.PERSONA_CURSOR_CLI: (
+            "matraix.agents.persona.cursor_cli:PersonaCursorCli"
+        ),
         AgentName.PERSONA_JSON_SURVEY: (
             "matraix.agents.persona.json_survey:PersonaJsonSurvey"
         ),

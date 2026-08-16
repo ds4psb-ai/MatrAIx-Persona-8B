@@ -10,6 +10,7 @@ __all__ = [
     "PersonaClaudeCode",
     "PersonaCocoa",
     "PersonaCodex",
+    "PersonaCursorCli",
     "PersonaComputer1",
     "PersonaGeminiCli",
     "PersonaOpenHandsSDK",
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from matraix.agents.persona.claude_code import PersonaClaudeCode
     from matraix.agents.persona.cocoa import PersonaCocoa
     from matraix.agents.persona.codex import PersonaCodex
+    from matraix.agents.persona.cursor_cli import PersonaCursorCli
     from matraix.agents.persona.computer_1 import PersonaComputer1
     from matraix.agents.persona.gemini_cli import PersonaGeminiCli
     from matraix.agents.persona.loader import (
@@ -43,6 +45,10 @@ _LAZY_IMPORTS = {
     ),
     "PersonaCocoa": ("matraix.agents.persona.cocoa", "PersonaCocoa"),
     "PersonaCodex": ("matraix.agents.persona.codex", "PersonaCodex"),
+    "PersonaCursorCli": (
+        "matraix.agents.persona.cursor_cli",
+        "PersonaCursorCli",
+    ),
     "PersonaComputer1": (
         "matraix.agents.persona.computer_1",
         "PersonaComputer1",

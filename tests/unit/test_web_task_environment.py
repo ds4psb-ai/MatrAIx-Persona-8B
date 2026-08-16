@@ -14,6 +14,7 @@ from matraix.web_task_environment import (
 
 def test_is_cli_web_harness() -> None:
     assert is_cli_web_harness("persona-codex")
+    assert is_cli_web_harness("persona-cursor-cli")
     assert not is_cli_web_harness("persona-openhands-sdk")
 
 

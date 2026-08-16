@@ -82,6 +82,13 @@ cd /Users/ted/matraix-lab
 bash scripts/smoke_codex_oauth.sh
 ```
 
+Cursor 구독(Grok 포함)으로 같은 설문 스모크를 돌리려면 `agent login` 후
+[Cursor CLI OAuth](cursor-cli-oauth.md)를 따른다.
+
+```bash
+bash scripts/smoke_cursor_oauth.sh
+```
+
 [OAuth smoke script](../scripts/smoke_codex_oauth.sh)는
 `CODEX_FORCE_AUTH_JSON=1`과 `CODEX_AUTH_JSON_PATH=$HOME/.codex/auth.json`을
 설정한 뒤 upstream `persona-codex` 어댑터를 Docker에서 호출한다. 스모크는

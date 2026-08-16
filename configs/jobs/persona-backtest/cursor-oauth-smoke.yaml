@@ -1,0 +1,20 @@
+job_name: cursor-oauth-persona-smoke
+jobs_dir: persona-backtest-runs/cursor-oauth-smoke/jobs
+n_attempts: 1
+timeout_multiplier: 1.0
+agent_setup_timeout_multiplier: 3.0
+n_concurrent_trials: 1
+quiet: false
+
+environment:
+  type: docker
+  delete: false
+
+agents:
+  - name: persona-cursor-cli
+    model_name: cursor/grok-4.6
+    kwargs:
+      persona_path: persona/datasets/matraix-persona-dev-sample/persona_0042.yaml
+
+tasks:
+  - path: application/tasks/survey_price-sensitivity-hasbro-gaming-candy-land

@@ -69,6 +69,7 @@ def test_options_knob_values_match_allowed(config_manager):
     assert "dashscope/deepseek-v4-pro" in PERSONA_MODEL_OPTIONS
     assert "openai/gpt-5.4" in PERSONA_MODEL_OPTIONS
     assert "openai/gpt-5.5" in PERSONA_MODEL_OPTIONS
+    assert "cursor/grok-4.6" in PERSONA_MODEL_OPTIONS
 
 
 def test_options_rebuilds_agent_flag(config_manager):

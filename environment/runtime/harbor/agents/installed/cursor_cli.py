@@ -1,7 +1,10 @@
 import json
 import os
 import shlex
+import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -14,6 +17,7 @@ from harbor.agents.installed.base import (
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
+from harbor.utils.env import parse_bool_env_value
 from harbor.models.trajectories import (
     Agent,
     FinalMetrics,
@@ -155,6 +159,7 @@ class CursorCli(BaseInstalledAgent):
     SUPPORTS_ATIF: bool = True
 
     _OUTPUT_FILENAME = "cursor-cli.txt"
+    _REMOTE_CURSOR_SECRETS_DIR = PurePosixPath("/tmp/cursor-secrets")
 
     # Per-million-token USD rates from https://cursor.com/docs/models-and-pricing
     # (API pool table for Composer; Auto pool for auto). Converted to per-token below.
@@ -201,7 +206,21 @@ class CursorCli(BaseInstalledAgent):
         "composer2.5": "composer-2.5",
         "composer2": "composer-2",
         "composer-2-fast-mode": "composer-2-fast",
+        "grok-4-6": "grok-4.6",
+        "grok-4.6-xhigh": "grok-4.6",
+        "cursor-grok-4.6": "grok-4.6",
+        "cursor-grok-4.6-xhigh": "grok-4.6",
     }
+    # `agent --list-models` ids. Harbor keeps cursor/grok-4.6; the CLI flag
+    # is the Extra High SKU (Codex ultra analogue).
+    _CURSOR_CLI_MODEL_IDS: dict[str, str] = {
+        "grok-4.6": "cursor-grok-4.6-xhigh",
+        "grok-4-6": "cursor-grok-4.6-xhigh",
+        "grok-4.6-xhigh": "cursor-grok-4.6-xhigh",
+        "cursor-grok-4.6": "cursor-grok-4.6-xhigh",
+        "cursor-grok-4.6-xhigh": "cursor-grok-4.6-xhigh",
+    }
+    _CURSOR_LOGIN_DOMAIN = "cursor"
 
     CLI_FLAGS = [
         CliFlag(
@@ -605,6 +624,192 @@ class CursorCli(BaseInstalledAgent):
         escaped = shlex.quote(config)
         return f"mkdir -p ~/.cursor && echo {escaped} > ~/.cursor/mcp.json"
 
+    @staticmethod
+    def host_auth_json_candidates() -> tuple[Path, ...]:
+        """Login store locations used by `cursor-agent` on Linux/Docker.
+
+        Darwin ``agent login`` stores tokens in the macOS keychain, not a file.
+        Harbor exports that keychain into ``~/.cursor/auth.json`` so Linux
+        trials can read the login store. Linux/Docker reads
+        ``$XDG_CONFIG_HOME/cursor/auth.json`` (default ``~/.config/cursor``).
+        """
+        home = Path.home()
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+        return (
+            home / ".cursor" / "auth.json",
+            xdg / "cursor" / "auth.json",
+        )
+
+    @classmethod
+    def darwin_keychain_ids(
+        cls, domain: str = _CURSOR_LOGIN_DOMAIN
+    ) -> tuple[str, str, str]:
+        """Return (account, access-token service, refresh-token service)."""
+        name = domain.strip() or cls._CURSOR_LOGIN_DOMAIN
+        return f"{name}-user", f"{name}-access-token", f"{name}-refresh-token"
+
+    @staticmethod
+    def _read_macos_keychain_password(*, account: str, service: str) -> str:
+        result = subprocess.run(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-a",
+                account,
+                "-s",
+                service,
+                "-w",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            hint = detail[0][:160] if detail else f"exit {result.returncode}"
+            raise ValueError(
+                f"macOS keychain item {service!r} for {account!r} is missing "
+                f"({hint}). Run `agent login`."
+            )
+        secret = result.stdout.rstrip("\n")
+        if not secret:
+            raise ValueError(
+                f"macOS keychain item {service!r} for {account!r} is empty. "
+                "Run `agent login`."
+            )
+        return secret
+
+    @classmethod
+    def _write_auth_json_from_darwin_keychain(cls, dest: Path) -> Path:
+        """Export `agent login` keychain tokens into a Linux-readable auth.json."""
+        account, access_service, refresh_service = cls.darwin_keychain_ids()
+        access_token = cls._read_macos_keychain_password(
+            account=account, service=access_service
+        )
+        refresh_token = cls._read_macos_keychain_password(
+            account=account, service=refresh_service
+        )
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest.write_text(
+            json.dumps(
+                {"accessToken": access_token, "refreshToken": refresh_token},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        dest.chmod(0o600)
+        return dest
+
+    @classmethod
+    def export_host_login_store(cls, dest: Path | None = None) -> Path:
+        """Materialize a host auth.json for Docker injection.
+
+        On Darwin, `agent login` writes the macOS keychain. Export that into
+        ``~/.cursor/auth.json`` (or ``dest``). On Linux, return an existing
+        login file.
+        """
+        target = Path(dest) if dest is not None else cls.host_auth_json_candidates()[0]
+        if sys.platform == "darwin":
+            return cls._write_auth_json_from_darwin_keychain(target)
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        for candidate in cls.host_auth_json_candidates():
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        raise ValueError(
+            "Cursor login store is missing. Run `agent login`. Expected "
+            "~/.cursor/auth.json (macOS export) or ~/.config/cursor/auth.json "
+            "(Linux)."
+        )
+
+    @classmethod
+    def cli_model_id(cls, model_name: str) -> str:
+        """Map Harbor ``provider/model`` to a `cursor-agent --model` id."""
+        slug = model_name.split("/", 1)[-1]
+        return cls._CURSOR_CLI_MODEL_IDS.get(slug, slug)
+
+    def _resolve_auth_json_path(self) -> Path | None:
+        """Resolve which Cursor auth.json to inject, if any.
+
+        Defaults to None (CURSOR_API_KEY auth). Opt into login-store auth via:
+          - CURSOR_AUTH_JSON_PATH=<path> → use that specific file
+          - CURSOR_FORCE_AUTH_JSON=<truthy> → use ~/.cursor/auth.json
+            (or ~/.config/cursor/auth.json); on Darwin, export the keychain
+            login into that file when it is missing
+        """
+        explicit = self._get_env("CURSOR_AUTH_JSON_PATH")
+        if explicit:
+            path = Path(explicit).expanduser()
+            if not path.is_file():
+                raise ValueError(
+                    f"CURSOR_AUTH_JSON_PATH points to non-existent file: {explicit}"
+                )
+            return path
+
+        if parse_bool_env_value(
+            self._get_env("CURSOR_FORCE_AUTH_JSON"),
+            name="CURSOR_FORCE_AUTH_JSON",
+            default=False,
+        ):
+            for candidate in self.host_auth_json_candidates():
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return candidate
+            if sys.platform == "darwin":
+                dest = self.host_auth_json_candidates()[0]
+                return self._write_auth_json_from_darwin_keychain(dest)
+            raise ValueError(
+                "CURSOR_FORCE_AUTH_JSON is set but no Cursor login store was found. "
+                "Run `agent login`, then retry. On macOS the login lives in the "
+                "keychain and is exported to ~/.cursor/auth.json; on Linux it is "
+                "~/.config/cursor/auth.json."
+            )
+
+        return None
+
+    def _should_force_login(self) -> bool:
+        """Whether to drop CURSOR_API_KEY so the CLI bills the Cursor subscription."""
+        return parse_bool_env_value(
+            self._get_env("CURSOR_FORCE_AUTH_JSON"),
+            name="CURSOR_FORCE_AUTH_JSON",
+            default=False,
+        ) or bool(self._get_env("CURSOR_AUTH_JSON_PATH"))
+
+    async def _inject_auth_json(
+        self,
+        environment: BaseEnvironment,
+        auth_json_path: Path,
+        env: dict[str, str],
+    ) -> None:
+        """Upload host auth.json into the trial at both Cursor CLI lookup paths."""
+        remote_secrets_dir = self._REMOTE_CURSOR_SECRETS_DIR.as_posix()
+        remote_tmp = (self._REMOTE_CURSOR_SECRETS_DIR / "auth.json").as_posix()
+        await self.exec_as_agent(
+            environment,
+            command=(
+                f"mkdir -p {shlex.quote(remote_secrets_dir)} "
+                "~/.cursor ~/.config/cursor"
+            ),
+            env=env,
+        )
+        await environment.upload_file(str(auth_json_path), remote_tmp)
+        if environment.default_user is not None:
+            await self.exec_as_root(
+                environment,
+                command=f"chown {environment.default_user} {shlex.quote(remote_tmp)}",
+            )
+        await self.exec_as_agent(
+            environment,
+            command=(
+                f"cp {shlex.quote(remote_tmp)} ~/.cursor/auth.json\n"
+                f"cp {shlex.quote(remote_tmp)} ~/.config/cursor/auth.json\n"
+                "chmod 600 ~/.cursor/auth.json ~/.config/cursor/auth.json"
+            ),
+            env=env,
+        )
+        self.logger.debug("Cursor auth: using auth.json from %s", auth_json_path)
+
     def _build_register_skills_command(self) -> str | None:
         """Return a shell command that copies Harbor skills to Cursor's skills dir."""
         if not self.skills_dir:
@@ -629,16 +834,41 @@ class CursorCli(BaseInstalledAgent):
         if not self.model_name or "/" not in self.model_name:
             raise ValueError("Model name must be in the format provider/model_name")
 
-        model = self.model_name.split("/")[-1]
+        model = self.cli_model_id(self.model_name)
 
-        # Handle API key
-        env = {}
-        if "CURSOR_API_KEY" in os.environ:
-            env["CURSOR_API_KEY"] = os.environ["CURSOR_API_KEY"]
+        # Auth resolution mirrors Codex:
+        #   1. CURSOR_AUTH_JSON_PATH=<path> → upload that auth.json
+        #   2. CURSOR_FORCE_AUTH_JSON=<truthy> → upload ~/.cursor/auth.json
+        #   3. CURSOR_AUTH_TOKEN → subscription token env (no API key)
+        #   4. Default: CURSOR_API_KEY
+        force_login = self._should_force_login()
+        auth_json_path = self._resolve_auth_json_path()
+        auth_token = (self._get_env("CURSOR_AUTH_TOKEN") or "").strip()
+        api_key = (self._get_env("CURSOR_API_KEY") or "").strip()
+
+        if force_login and auth_json_path is None and not auth_token:
+            raise ValueError(
+                "CURSOR_FORCE_AUTH_JSON is set but no Cursor login store or "
+                "CURSOR_AUTH_TOKEN was found. Run `agent login`."
+            )
+
+        env: dict[str, str] = {}
+        if auth_json_path is not None:
+            self.logger.debug("Cursor auth: using auth.json from %s", auth_json_path)
+            await self._inject_auth_json(environment, auth_json_path, env)
+        elif auth_token and (force_login or not api_key):
+            self.logger.debug("Cursor auth: using CURSOR_AUTH_TOKEN")
+            env["CURSOR_AUTH_TOKEN"] = auth_token
+        elif api_key and not force_login:
+            self.logger.debug("Cursor auth: using CURSOR_API_KEY")
+            env["CURSOR_API_KEY"] = api_key
         else:
             raise ValueError(
-                "CURSOR_API_KEY environment variable is required. "
-                "Please set your Cursor API key."
+                "Cursor CLI auth is required. Use one of:\n"
+                "  - Subscription: `agent login`, then "
+                "CURSOR_FORCE_AUTH_JSON=1 (injects ~/.cursor/auth.json)\n"
+                "  - Subscription token: CURSOR_AUTH_TOKEN\n"
+                "  - API key: CURSOR_API_KEY"
             )
 
         mcp_command = self._build_register_mcp_servers_command()

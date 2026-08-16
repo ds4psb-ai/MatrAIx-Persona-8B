@@ -68,6 +68,14 @@ export const CLI_PERSONA_AGENTS: PersonaAgentOption[] = [
     badge: "OpenAI",
   },
   {
+    value: "persona-cursor-cli",
+    label: "Cursor",
+    capability: "Terminal CLI",
+    tier: "standard",
+    summary: "general-purpose terminal agent in docker — Cursor subscription login, including Grok.",
+    badge: "Cursor",
+  },
+  {
     value: "persona-gemini-cli",
     label: "Gemini CLI",
     capability: "Terminal CLI",
@@ -211,6 +219,18 @@ export function webPersonaModelSelectOptions(
   }
   if (agentId === "persona-codex") {
     return options.filter((opt) => opt.value.startsWith("openai/"));
+  }
+  if (agentId === "persona-cursor-cli") {
+    const cursor = options.filter((opt) => opt.value.startsWith("cursor/"));
+    if (cursor.length > 0) return cursor;
+    return [
+      {
+        value: "cursor/grok-4.6",
+        label: "Grok 4.6",
+        meta: "CLI default (Cursor subscription)",
+        summary: "Cursor CLI harness bills the host Cursor login, including Grok.",
+      },
+    ];
   }
   if (agentId === "persona-gemini-cli") {
     const google = options.filter(
